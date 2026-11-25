@@ -20,6 +20,7 @@ local pref_defaults = {
 	},
 	suffix_option = SuffixOption.PERCENT,
 	additional_suffix = "%",
+	exclude_suffix_for_1x = true,
 }
 
 local plugin = nil
@@ -123,7 +124,7 @@ local function show_export_dialog()
 		local base = data.output_file_base or ""
 		local suffix_opt = plugin.preferences.suffix_option
 		local add_suffix = plugin.preferences.additional_suffix
-		local preview = format_output_filename(base, suffix_opt, add_suffix, 1)
+		local preview = format_output_filename(base, suffix_opt, add_suffix, 2)
 		dialog:modify({
 			id = "output_file_preview",
 			text = preview,
@@ -137,6 +138,7 @@ local function show_export_dialog()
 			label = "Output File Base:",
 			filename = app.sprite.filename:gsub(".aseprite", ".")
 				.. app.preferences.export_file.image_default_extension,
+			open = false,
 			save = true,
 			entry = true,
 			onchange = function()
@@ -169,6 +171,14 @@ local function show_export_dialog()
 			onchange = function()
 				plugin.preferences.additional_suffix = dialog.data.additional_suffix
 				preview_filename(dialog)
+			end,
+		})
+		:check({
+			id = "exclude_suffix_for_1x",
+			label = "Exclude Suffix for 1x:",
+			selected = plugin.preferences.exclude_suffix_for_1x,
+			onclick = function()
+				plugin.preferences.exclude_suffix_for_1x = dialog.data.exclude_suffix_for_1x
 			end,
 		})
 		:label({
@@ -222,7 +232,12 @@ local function show_export_dialog()
 		local ok, error_message = pcall(function()
 			for _, scale in ipairs(selected_sizes) do
 				export_sprite = Sprite(app.sprite)
-				local filename = format_output_filename(data.output_file_base, suffix_option, additional_suffix, scale)
+				local filename = ""
+				if scale == 1 and plugin.preferences.exclude_suffix_for_1x then
+					filename = data.output_file_base
+				else
+					filename = format_output_filename(data.output_file_base, suffix_option, additional_suffix, scale)
+				end
 				if scale ~= 1 then
 					export_sprite:resize(
 						math.floor(export_sprite.width * scale + 0.5),
