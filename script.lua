@@ -40,13 +40,14 @@ local size_keys = {
 }
 
 local function split_output_file_base(file_base)
+	local sep = app.fs.pathSeparator
 	file_base = file_base or ""
 	local extension = nil
 	local slash = 0
 	local dot = nil
 	for i = #file_base, 1, -1 do
 		local char = file_base:sub(i, i)
-		if char == "/" or char == "\\" then
+		if char == sep then
 			slash = i
 			break
 		end
@@ -64,7 +65,7 @@ local function split_output_file_base(file_base)
 	if extension and extension ~= "" then
 		extension = extension:lower()
 	else
-		extension = "png"
+		extension = app.preferences.export_file.image_default_extension
 	end
 	return file_base, extension
 end
@@ -220,12 +221,12 @@ local function show_export_dialog()
 		local export_sprite = nil
 		local ok, error_message = pcall(function()
 			for _, scale in ipairs(selected_sizes) do
-				export_sprite = Sprite(sprite)
+				export_sprite = Sprite(app.sprite)
 				local filename = format_output_filename(data.output_file_base, suffix_option, additional_suffix, scale)
 				if scale ~= 1 then
 					export_sprite:resize(
-						math.floor(sprite.width * scale + 0.5),
-						math.floor(sprite.height * scale + 0.5)
+						math.floor(export_sprite.width * scale + 0.5),
+						math.floor(export_sprite.height * scale + 0.5)
 					)
 				end
 				export_sprite:saveCopyAs(filename)
