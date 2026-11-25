@@ -1,0 +1,14 @@
+{
+    "name": "multi-export",
+    "displayName": "Multi Export",
+    "description": "Export Aseprite project in multiple sizes and formats at once.",
+    "version": "1.0",
+    "publisher": "Splazhy",
+    "license": "MIT",
+    "categories": [ "Scripts" ],
+    "contributes": {
+        "scripts": [
+            { "path": "./script.lua" }
+        ]
+    }
+}
