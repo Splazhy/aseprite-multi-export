@@ -1,273 +1,317 @@
-local SuffixOption = {
-	PERCENT = 1,
-	MULTIPLIER = 2,
+local PLUGIN_KEY = "Splazhy/multi-export"
+
+local PLUGIN_DEFAULTS = {
+	new_item_dialog_size = { width = 600, height = 300 },
 }
 
-local pref_defaults = {
-	sizes = {
-		false, -- 0.25x
-		false, -- 0.5x
-		true, -- 1x
-		false, -- 2x
-		false, -- 3x
-		false, -- 4x
-		false, -- 5x
-		false, -- 6x
-		false, -- 7x
-		false, -- 8x
-		false, -- 9x
-		false, -- 10x
-	},
-	suffix_option = SuffixOption.PERCENT,
-	additional_suffix = "%",
-	exclude_suffix_for_1x = true,
+local state = {
+	plugin = nil,
 }
 
-local plugin = nil
+local function get_all_layers(sprite)
+	local layers = {}
 
-local size_keys = {
-	{ 0.25, "25", "0-25" },
-	{ 0.5, "50", "0-5" },
-	{ 1, "100", "1" },
-	{ 2, "200", "2" },
-	{ 3, "300", "3" },
-	{ 4, "400", "4" },
-	{ 5, "500", "5" },
-	{ 6, "600", "6" },
-	{ 7, "700", "7" },
-	{ 8, "800", "8" },
-	{ 9, "900", "9" },
-	{ 10, "1000", "10" },
-}
+	local function insert_self_and_children_layers(layer)
+		if not layer.isGroup then
+			table.insert(layers, 1, layer)
+			return
+		end
+		for _, child_layer in ipairs(layer.layers) do
+			if child_layer.isGroup then
+				insert_self_and_children_layers(child_layer)
+			else
+				table.insert(layers, 1, child_layer)
+			end
+		end
+		table.insert(layers, 1, layer)
+	end
 
-local function split_output_file_base(file_base)
-	local sep = app.fs.pathSeparator
-	file_base = file_base or ""
-	local extension = nil
-	local slash = 0
-	local dot = nil
-	for i = #file_base, 1, -1 do
-		local char = file_base:sub(i, i)
-		if char == sep then
-			slash = i
+	for _, layer in ipairs(sprite.layers) do
+		insert_self_and_children_layers(layer)
+	end
+
+	return layers
+end
+
+local function export_all()
+	app.alert("todo")
+end
+
+local show_export_multiple_dialog, show_export_item_dialog
+
+show_export_item_dialog = function(parent_dialog, old_item, item_index)
+	assert(app.sprite ~= nil)
+	assert(state.plugin ~= nil)
+
+	local default_extension = app.preferences.export_file.image_default_extension
+	-- stylua: ignore start
+	local resize_options = { "25%", "50%", "100%", "200%", "300%", "400%", "500%", "600%", "700%", "800%", "900%", "1000%" }
+	-- stylua: ignore end
+	local resize = old_item and tonumber(old_item.resize) or 100
+	local resize_option = nil
+	for _, option in ipairs(resize_options) do
+		if tonumber(option:gsub("%%", ""), 10) == resize then
+			resize_option = option
 			break
 		end
 	end
-	for i = #file_base, slash + 1, -1 do
-		if file_base:sub(i, i) == "." then
-			dot = i
+	local use_custom_resize = resize_option == nil
+	local export_items = app.sprite.properties(PLUGIN_KEY).export_items or {}
+	local output_file = old_item and old_item.output_file
+		or app.sprite.filename:gsub(".aseprite", ".") .. default_extension
+	local function has_output_file_collision(candidate)
+		for index, item in ipairs(export_items) do
+			if index ~= item_index and item.output_file == candidate then
+				return true
+			end
+		end
+		return false
+	end
+	local d
+	d = Dialog({
+		title = old_item and "Edit Export Item" or "New Export Item",
+		parent = parent_dialog,
+		onclose = function()
+			local bounds = d.bounds
+			state.plugin.preferences.new_item_dialog_bounds = {
+				x = bounds.x,
+				y = bounds.y,
+				width = bounds.width,
+				height = bounds.height,
+			}
+		end,
+	})
+	d:file({
+		id = "output_file",
+		label = "Output File:",
+		filename = output_file,
+		entry = true,
+		onchange = function()
+			local has_collision = has_output_file_collision(d.data.output_file)
+			local bounds = d.bounds
+			d:modify({
+				id = "save",
+				enabled = not has_collision,
+			})
+			d:modify({
+				id = "collision_label",
+				visible = has_collision,
+			})
+			d.bounds = bounds
+		end,
+	})
+	d:combobox({
+		id = "resize_combobox",
+		label = "Resize:",
+		option = resize_option or "100%",
+		options = resize_options,
+	})
+	d:number({
+		id = "resize_number",
+		label = "Resize (%):",
+		text = tostring(resize),
+		decimals = 0,
+		visible = use_custom_resize,
+	})
+	d:check({
+		id = "resize_custom_check",
+		label = "Custom Resize:",
+		selected = use_custom_resize,
+		onclick = function()
+			local is_checked = d.data.resize_custom_check
+			use_custom_resize = is_checked
+			local bounds = d.bounds
+			d:modify({ id = "resize_combobox", visible = not is_checked })
+			d:modify({ id = "resize_number", visible = is_checked })
+			d.bounds = bounds
+		end,
+	})
+	d:combobox({
+		id = "area_combobox",
+		label = "Area:",
+		option = old_item and old_item.area or "Canvas",
+		options = { "Canvas", "Selection" },
+	})
+
+	local layers_options = {
+		"Visible layers",
+		"Selected layers",
+	}
+	local layers = get_all_layers(app.sprite)
+	for _, layer in ipairs(layers) do
+		local layer_type = layer.isGroup and "Group" or "Layer"
+		local layer_option = layer_type .. ": " .. layer.name
+		table.insert(layers_options, layer_option)
+	end
+	local layers_option = old_item and old_item.layers or "Visible layers"
+	local layers_option_found = false
+	for _, option in ipairs(layers_options) do
+		if option == layers_option then
+			layers_option_found = true
 			break
 		end
 	end
-	if dot then
-		extension = file_base:sub(dot + 1)
-		file_base = file_base:sub(1, dot - 1)
+	if not layers_option_found then
+		table.insert(layers_options, layers_option)
 	end
-	if extension and extension ~= "" then
-		extension = extension:lower()
-	else
-		extension = app.preferences.export_file.image_default_extension
-	end
-	return file_base, extension
-end
+	d:combobox({
+		id = "layers_combobox",
+		label = "Layers:",
+		option = layers_option,
+		options = layers_options,
+	})
+	d:label({
+		id = "collision_label",
+		text = "Error: Output file collides with an existing export item.",
+		visible = has_output_file_collision(output_file),
+	})
+	d:newrow()
+	d:button({
+		id = "save",
+		text = "Save",
+		focus = true,
+		enabled = not has_output_file_collision(output_file),
+		onclick = function()
+			local data = d.data
+			local output_file = data.output_file
 
-local function find_scale_idx(scale)
-	for idx, value in ipairs(size_keys) do
-		if value[1] == scale then
-			return idx
-		end
-	end
-	return -1
-end
+			local resize_combobox = tonumber(data.resize_combobox:gsub("%%", ""), 10) -- Remove % suffix and parse to base 10 number
+			local resize_custom = data.resize_number
+			local resize = use_custom_resize and resize_custom or resize_combobox
+			local area = data.area_combobox
+			local layers = data.layers_combobox
 
-local function format_output_filename(file_base, suffix_opt, add_suffix, scale)
-	local base, extension = split_output_file_base(file_base)
-	local idx = find_scale_idx(scale)
-	local opt = suffix_opt + 1
-	return base .. size_keys[idx][opt] .. add_suffix .. "." .. extension
-end
-
-local function load_preference()
-	assert(plugin ~= nil)
-	local existing_pref = plugin.preferences or {}
-	local pref = {}
-	for k, v in pairs(pref_defaults) do
-		pref[k] = v
-	end
-	for k, v in pairs(existing_pref) do
-		pref[k] = v
-	end
-	plugin.preferences = pref
-end
-
-local function show_export_dialog()
-	assert(plugin ~= nil)
-	local function update_size(size, check_id, dialog)
-		local index = nil
-		for i, value in ipairs(size_keys) do
-			if value[1] == size then
-				index = i
-				break
-			end
-		end
-		if index == nil then
-			return
-		end
-		plugin.preferences.sizes[index] = dialog.data[check_id]
-	end
-
-	local function preview_filename(dialog)
-		if dialog == nil then
-			return
-		end
-		local data = dialog.data
-		local base = data.output_file_base or ""
-		local suffix_opt = plugin.preferences.suffix_option
-		local add_suffix = plugin.preferences.additional_suffix
-		local preview = format_output_filename(base, suffix_opt, add_suffix, 2)
-		dialog:modify({
-			id = "output_file_preview",
-			text = preview,
-		})
-	end
-
-	local dialog = Dialog("Export Multiple Files")
-	dialog
-		:file({
-			id = "output_file_base",
-			label = "Output File Base:",
-			filename = app.sprite.filename:gsub(".aseprite", ".")
-				.. app.preferences.export_file.image_default_extension,
-			open = false,
-			save = true,
-			entry = true,
-			onchange = function()
-				preview_filename(dialog)
-			end,
-		})
-		:radio({
-			id = "output_file_suffix_radio_percent",
-			label = "Suffix Template:",
-			text = "25, 50, 100, 200",
-			selected = plugin.preferences.suffix_option == SuffixOption.PERCENT,
-			onclick = function()
-				plugin.preferences.suffix_option = SuffixOption.PERCENT
-				preview_filename(dialog)
-			end,
-		})
-		:radio({
-			id = "output_file_suffix_radio_multiplier",
-			text = "0-25, 0-5, 1, 2",
-			selected = plugin.preferences.suffix_option == SuffixOption.MULTIPLIER,
-			onclick = function()
-				plugin.preferences.suffix_option = SuffixOption.MULTIPLIER
-				preview_filename(dialog)
-			end,
-		})
-		:entry({
-			id = "additional_suffix",
-			label = "Additional Suffix:",
-			text = plugin.preferences.additional_suffix:gsub("%%", "%%%%"), -- Escape % for the entry field
-			onchange = function()
-				plugin.preferences.additional_suffix = dialog.data.additional_suffix
-				preview_filename(dialog)
-			end,
-		})
-		:check({
-			id = "exclude_suffix_for_1x",
-			label = "Exclude Suffix for 1x:",
-			selected = plugin.preferences.exclude_suffix_for_1x,
-			onclick = function()
-				plugin.preferences.exclude_suffix_for_1x = dialog.data.exclude_suffix_for_1x
-			end,
-		})
-		:label({
-			id = "output_file_preview",
-			label = "Output Preview:",
-		})
-	preview_filename(dialog)
-	for i, value in ipairs(size_keys) do
-		local key = value[1]
-		local percent = value[2]
-		local multiplier = value[3]
-		local check_id = "x" .. multiplier .. "_check"
-		if key == 5 then
-			dialog:newrow()
-		end
-		dialog:check({
-			id = check_id,
-			label = i == 1 and "Sizes:" or nil,
-			text = percent .. "%",
-			selected = plugin.preferences.sizes[i],
-			onclick = function()
-				update_size(key, check_id, dialog)
-			end,
-		})
-	end
-	dialog
-		:button({ id = "confirm_export", text = "Export", focus = true })
-		:button({ id = "cancel_export", text = "Cancel" })
-		:show()
-	local data = dialog.data
-
-	if data.confirm_export then
-		if not app.sprite then
-			app.alert({ title = "Error", text = "No active sprite" })
-			return
-		end
-
-		local suffix_option = plugin.preferences.suffix_option
-		local additional_suffix = plugin.preferences.additional_suffix
-		local exported = {}
-		local selected_sizes = {}
-		for i, size in ipairs(size_keys) do
-			local scale = size[1]
-			if plugin.preferences.sizes[i] then
-				table.insert(selected_sizes, scale)
-			end
-		end
-		table.sort(selected_sizes)
-
-		local export_sprite = nil
-		local ok, error_message = pcall(function()
-			for _, scale in ipairs(selected_sizes) do
-				export_sprite = Sprite(app.sprite)
-				local filename = ""
-				if scale == 1 and plugin.preferences.exclude_suffix_for_1x then
-					filename = data.output_file_base
+			local props = app.sprite.properties(PLUGIN_KEY)
+			app.transaction(function()
+				local export_items = props.export_items or {}
+				local export_item = {
+					output_file = output_file,
+					layers = layers,
+					area = area,
+					resize = resize,
+				}
+				if old_item then
+					export_items[item_index] = export_item
 				else
-					filename = format_output_filename(data.output_file_base, suffix_option, additional_suffix, scale)
+					table.insert(export_items, export_item)
 				end
-				if scale ~= 1 then
-					export_sprite:resize(
-						math.floor(export_sprite.width * scale + 0.5),
-						math.floor(export_sprite.height * scale + 0.5)
-					)
-				end
-				export_sprite:saveCopyAs(filename)
-				export_sprite:close()
-				table.insert(exported, filename)
-			end
-		end)
+				props.export_items = export_items
+			end)
+			d:close()
+			parent_dialog:close()
+			show_export_multiple_dialog()
+		end,
+	})
+	d:button({ text = "Cancel" })
 
-		if ok then
-			local message = { "Exported " .. #exported .. " files:" }
-			for _, filename in ipairs(exported) do
-				table.insert(message, filename)
-			end
-			app.alert({ title = "Export Successful", text = message })
-		else
-			if export_sprite then
-				export_sprite:close()
-			end
-			app.alert({ title = "Export Failure", text = tostring(error_message) })
-		end
+	local bounds = Rectangle()
+	local saved_bounds = state.plugin.preferences.new_item_dialog_bounds
+	if saved_bounds == nil then
+		local win_w = app.window.width
+		local win_h = app.window.height
+		local size = PLUGIN_DEFAULTS.new_item_dialog_size
+		bounds.x = math.floor((win_w - size.width) / 2)
+		bounds.y = math.floor((win_h - size.height) / 2)
+		bounds.width = size.width
+		bounds.height = size.height
+	else
+		bounds.x = saved_bounds.x
+		bounds.y = saved_bounds.y
+		bounds.width = saved_bounds.width
+		bounds.height = saved_bounds.height
+	end
+	d:show({ bounds = bounds })
+end
+
+local function edit_export_item(parent_dialog, old_item, index)
+	show_export_item_dialog(parent_dialog, old_item, index)
+end
+
+local function new_export_item(parent_dialog)
+	show_export_item_dialog(parent_dialog)
+end
+
+show_export_multiple_dialog = function()
+	local props = app.sprite.properties(PLUGIN_KEY)
+
+	if props.export_items == nil then
+		props.export_items = {}
+	end
+
+	local d
+	d = Dialog({
+		title = "Export Multiple",
+		onclose = function()
+			local bounds = d.bounds
+			state.plugin.preferences.export_multiple_dialog_bounds = {
+				x = bounds.x,
+				y = bounds.y,
+				width = bounds.width,
+				height = bounds.height,
+			}
+		end,
+	})
+	if #props.export_items == 0 then
+		d:label({ text = "" })
+		d:newrow()
+		d:label({ text = "This sprite doesn't have export items" })
+		d:newrow()
+		d:label({ text = "" })
+	end
+	for i, item in ipairs(props.export_items) do
+		d:button({
+			label = item.output_file,
+			text = "Edit",
+			onclick = function()
+				edit_export_item(d, item, i)
+			end,
+		})
+		d:button({
+			text = "Remove",
+			onclick = function()
+				app.transaction(function()
+					local export_items = props.export_items
+					table.remove(export_items, i)
+					props.export_items = export_items
+				end)
+				d:close()
+				show_export_multiple_dialog()
+			end,
+		})
+	end
+	d:separator()
+	d:button({
+		text = "Export All",
+		focus = true,
+		enabled = #props.export_items > 0,
+		onclick = export_all,
+	})
+	d:button({
+		text = "New Item",
+		hexpand = false,
+		onclick = function()
+			new_export_item(d)
+		end,
+	})
+	d:button({ text = "Cancel" })
+
+	local saved_bounds = state.plugin.preferences.export_multiple_dialog_bounds
+	if saved_bounds == nil then
+		d:show({ autoscrollbars = true })
+	else
+		local bounds = Rectangle()
+		bounds.x = saved_bounds.x
+		bounds.y = saved_bounds.y
+		bounds.width = saved_bounds.width
+		bounds.height = saved_bounds.height
+		d:show({ bounds = bounds, autoscrollbars = true })
 	end
 end
 
--- Add 'Export Multiple...' command in 'File > Export' menu
-local function add_export_command()
-	assert(plugin ~= nil)
+function init(plugin)
+	state.plugin = plugin
+
+	-- Add 'Export Multiple...' command in 'File > Export' menu
 	plugin:newCommand({
 		id = "file_export_multiple",
 		title = "Export Multiple",
@@ -276,13 +320,6 @@ local function add_export_command()
 			-- Only available when user has a project opened
 			return app.sprite ~= nil
 		end,
-		onclick = show_export_dialog,
+		onclick = show_export_multiple_dialog,
 	})
-end
-
-function init(plugin_)
-	-- Loading plugin.preferences or populate with defaults
-	plugin = plugin_
-	load_preference()
-	add_export_command()
 end

@@ -1,5 +1,5 @@
 {
-    "name": "splazhy-multi-export",
+    "name": "multi-export",
     "displayName": "[Splazhy] Multi Export",
     "description": "Export Aseprite project in multiple sizes and formats at once.",
     "version": "1.0",
