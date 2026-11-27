@@ -1,33 +1,39 @@
 local PLUGIN_KEY = "Splazhy/multi-export"
 
 local PLUGIN_DEFAULTS = {
-	new_item_dialog_size = { width = 600, height = 300 },
+	new_item_dialog_size = { width = 600, height = 440 },
 }
+
+local MAX_OUTPUT_FILE_PREVIEW_LENGTH = 50
 
 local state = {
 	plugin = nil,
 }
 
+local function truncate_front(str, max_len)
+	if #str > max_len then
+		return "..." .. str:sub(-(max_len - 3))
+	end
+	return str
+end
+
 local function get_all_layers(sprite)
 	local layers = {}
 
-	local function insert_self_and_children_layers(layer)
+	local function insert_self_and_children_layers(layer, parent_path)
+		local layer_path = parent_path == "" and layer.name or parent_path .. " > " .. layer.name
 		if not layer.isGroup then
-			table.insert(layers, 1, layer)
+			table.insert(layers, 1, { layer = layer, path = layer_path })
 			return
 		end
 		for _, child_layer in ipairs(layer.layers) do
-			if child_layer.isGroup then
-				insert_self_and_children_layers(child_layer)
-			else
-				table.insert(layers, 1, child_layer)
-			end
+			insert_self_and_children_layers(child_layer, layer_path)
 		end
-		table.insert(layers, 1, layer)
+		table.insert(layers, 1, { layer = layer, path = layer_path })
 	end
 
 	for _, layer in ipairs(sprite.layers) do
-		insert_self_and_children_layers(layer)
+		insert_self_and_children_layers(layer, "")
 	end
 
 	return layers
@@ -105,6 +111,7 @@ show_export_item_dialog = function(parent_dialog, old_item, item_index)
 		label = "Resize:",
 		option = resize_option or "100%",
 		options = resize_options,
+		visible = not use_custom_resize,
 	})
 	d:number({
 		id = "resize_number",
@@ -133,15 +140,23 @@ show_export_item_dialog = function(parent_dialog, old_item, item_index)
 		options = { "Canvas", "Selection" },
 	})
 
+	local layer_option_to_ref = {}
 	local layers_options = {
 		"Visible layers",
 		"Selected layers",
 	}
 	local layers = get_all_layers(app.sprite)
-	for _, layer in ipairs(layers) do
+	for _, layer_info in ipairs(layers) do
+		local layer = layer_info.layer
 		local layer_type = layer.isGroup and "Group" or "Layer"
-		local layer_option = layer_type .. ": " .. layer.name
+		local layer_option = layer_type .. ": " .. layer_info.path
+		while layer_option_to_ref[layer_option] ~= nil do
+			-- HACK: Append duplicate layer names with spaces
+			layer_option = layer_option .. " "
+		end
 		table.insert(layers_options, layer_option)
+		local uuid = tostring(layer.uuid)
+		layer_option_to_ref[layer_option] = { uuid = uuid, layer = layer }
 	end
 	local layers_option = old_item and old_item.layers or "Visible layers"
 	local layers_option_found = false
@@ -160,6 +175,30 @@ show_export_item_dialog = function(parent_dialog, old_item, item_index)
 		option = layers_option,
 		options = layers_options,
 	})
+	d:combobox({
+		id = "frames_combobox",
+		label = "Frames:",
+		option = old_item and old_item.frames or "All frames",
+		options = { "All frames", "Selected frames" },
+	})
+	d:combobox({
+		id = "animation_direction_combobox",
+		label = "Animation Direction:",
+		option = old_item and old_item.animation_direction or "Forward",
+		options = { "Forward", "Reverse", "Ping-pong", "Ping-pong Reverse" },
+	})
+	d:check({
+		id = "export_for_twitter_check",
+		text = "Export for Twitter",
+		selected = old_item and old_item.export_for_twitter,
+	})
+	d:newrow()
+	d:check({
+		id = "ignore_empty_frames_check",
+		text = "Ignore empty frames",
+		selected = old_item and old_item.ignore_empty_frames,
+	})
+	d:separator()
 	d:label({
 		id = "collision_label",
 		text = "Error: Output file collides with an existing export item.",
@@ -180,6 +219,10 @@ show_export_item_dialog = function(parent_dialog, old_item, item_index)
 			local resize = use_custom_resize and resize_custom or resize_combobox
 			local area = data.area_combobox
 			local layers = data.layers_combobox
+			local frames = data.frames_combobox
+			local animation_direction = data.animation_direction_combobox
+			local export_for_twitter = data.export_for_twitter_check
+			local ignore_empty_frames = data.ignore_empty_frames_check
 
 			local props = app.sprite.properties(PLUGIN_KEY)
 			app.transaction(function()
@@ -189,6 +232,10 @@ show_export_item_dialog = function(parent_dialog, old_item, item_index)
 					layers = layers,
 					area = area,
 					resize = resize,
+					frames = frames,
+					animation_direction = animation_direction,
+					export_for_twitter = export_for_twitter,
+					ignore_empty_frames = ignore_empty_frames,
 				}
 				if old_item then
 					export_items[item_index] = export_item
@@ -220,7 +267,7 @@ show_export_item_dialog = function(parent_dialog, old_item, item_index)
 		bounds.width = saved_bounds.width
 		bounds.height = saved_bounds.height
 	end
-	d:show({ bounds = bounds })
+	d:show({ bounds = bounds, autoscrollbars = true })
 end
 
 local function edit_export_item(parent_dialog, old_item, index)
@@ -257,10 +304,27 @@ show_export_multiple_dialog = function()
 		d:label({ text = "This sprite doesn't have export items" })
 		d:newrow()
 		d:label({ text = "" })
+		d:separator()
 	end
 	for i, item in ipairs(props.export_items) do
+		d:label({ label = truncate_front(item.output_file, MAX_OUTPUT_FILE_PREVIEW_LENGTH) })
 		d:button({
-			label = item.output_file,
+			label = item.resize
+				.. "%"
+				.. " · "
+				.. item.area
+				.. " · "
+				.. item.layers
+				.. " · "
+				.. item.frames
+				.. " · "
+				.. item.animation_direction,
+			text = "Export",
+			onclick = function()
+				app.alert("todo")
+			end,
+		})
+		d:button({
 			text = "Edit",
 			onclick = function()
 				edit_export_item(d, item, i)
@@ -278,8 +342,8 @@ show_export_multiple_dialog = function()
 				show_export_multiple_dialog()
 			end,
 		})
+		d:separator()
 	end
-	d:separator()
 	d:button({
 		text = "Export All",
 		focus = true,
@@ -288,7 +352,6 @@ show_export_multiple_dialog = function()
 	})
 	d:button({
 		text = "New Item",
-		hexpand = false,
 		onclick = function()
 			new_export_item(d)
 		end,
