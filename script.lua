@@ -58,7 +58,7 @@ show_export_item_dialog = function(parent_dialog, old_item, item_index)
 	local use_custom_resize = resize_option == nil
 	local export_items = app.sprite.properties(PLUGIN_KEY).export_items or {}
 	local output_file = old_item and old_item.output_file
-		or app.sprite.filename:gsub(".aseprite", ".") .. default_extension
+		or app.sprite.filename:gsub("%.aseprite$", ".") .. default_extension
 	local function has_output_file_collision(candidate)
 		for index, item in ipairs(export_items) do
 			if index ~= item_index and item.output_file == candidate then
