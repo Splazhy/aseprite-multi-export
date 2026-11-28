@@ -10,6 +10,23 @@ local state = {
 	plugin = nil,
 }
 
+local ExportItem = {
+	output_file = "Unnamed.aseprite",
+	resize = 100,
+	area = "Canvas",
+	layers = "Visible layers",
+	frames = "All frames",
+	animation_direction = "Forward",
+	export_for_twitter = false,
+	ignore_empty_frames = false,
+}
+ExportItem.__index = ExportItem
+
+function ExportItem:new(props)
+	local instance = props or {}
+	return setmetatable(instance, self)
+end
+
 local function truncate_front(str, max_len)
 	if #str > max_len then
 		return "..." .. str:sub(-(max_len - 3))
@@ -53,18 +70,25 @@ show_export_item_dialog = function(parent_dialog, old_item, item_index)
 	-- stylua: ignore start
 	local resize_options = { "25%", "50%", "100%", "200%", "300%", "400%", "500%", "600%", "700%", "800%", "900%", "1000%" }
 	-- stylua: ignore end
-	local resize = old_item and tonumber(old_item.resize) or 100
+
+	local props = app.sprite.properties(PLUGIN_KEY)
+	local export_items = props.export_items or {}
+	local export_item = ExportItem:new(old_item)
+
+	if not old_item then
+		export_item.output_file = app.sprite.filename:gsub("%.aseprite$", ".") .. default_extension
+	end
+
 	local resize_option = nil
 	for _, option in ipairs(resize_options) do
-		if tonumber(option:gsub("%%", ""), 10) == resize then
+		if tonumber(option:gsub("%%", ""), 10) == export_item.resize then
 			resize_option = option
 			break
 		end
 	end
 	local use_custom_resize = resize_option == nil
-	local export_items = app.sprite.properties(PLUGIN_KEY).export_items or {}
-	local output_file = old_item and old_item.output_file
-		or app.sprite.filename:gsub("%.aseprite$", ".") .. default_extension
+
+	local output_file = export_item.output_file
 	local function has_output_file_collision(candidate)
 		for index, item in ipairs(export_items) do
 			if index ~= item_index and item.output_file == candidate then
@@ -93,6 +117,7 @@ show_export_item_dialog = function(parent_dialog, old_item, item_index)
 		filename = output_file,
 		entry = true,
 		onchange = function()
+			export_item.output_file = d.data.output_file
 			local has_collision = has_output_file_collision(d.data.output_file)
 			local bounds = d.bounds
 			d:modify({
@@ -112,13 +137,19 @@ show_export_item_dialog = function(parent_dialog, old_item, item_index)
 		option = resize_option or "100%",
 		options = resize_options,
 		visible = not use_custom_resize,
+		onchange = function()
+			export_item.resize = tonumber(d.data.resize_combobox:gsub("%%", ""), 10)
+		end,
 	})
 	d:number({
 		id = "resize_number",
 		label = "Resize (%):",
-		text = tostring(resize),
+		text = tostring(export_item.resize),
 		decimals = 0,
 		visible = use_custom_resize,
+		onchange = function()
+			export_item.resize = d.data.resize_number
+		end,
 	})
 	d:check({
 		id = "resize_custom_check",
@@ -127,6 +158,11 @@ show_export_item_dialog = function(parent_dialog, old_item, item_index)
 		onclick = function()
 			local is_checked = d.data.resize_custom_check
 			use_custom_resize = is_checked
+			if is_checked then
+				export_item.resize = d.data.resize_number
+			else
+				export_item.resize = tonumber(d.data.resize_combobox:gsub("%%", ""), 10)
+			end
 			local bounds = d.bounds
 			d:modify({ id = "resize_combobox", visible = not is_checked })
 			d:modify({ id = "resize_number", visible = is_checked })
@@ -136,8 +172,11 @@ show_export_item_dialog = function(parent_dialog, old_item, item_index)
 	d:combobox({
 		id = "area_combobox",
 		label = "Area:",
-		option = old_item and old_item.area or "Canvas",
+		option = export_item.area,
 		options = { "Canvas", "Selection" },
+		onchange = function()
+			export_item.area = d.data.area_combobox
+		end,
 	})
 
 	local layer_option_to_ref = {}
@@ -158,7 +197,7 @@ show_export_item_dialog = function(parent_dialog, old_item, item_index)
 		local uuid = tostring(layer.uuid)
 		layer_option_to_ref[layer_option] = { uuid = uuid, layer = layer }
 	end
-	local layers_option = old_item and old_item.layers or "Visible layers"
+	local layers_option = export_item.layers
 	local layers_option_found = false
 	for _, option in ipairs(layers_options) do
 		if option == layers_option then
@@ -174,29 +213,44 @@ show_export_item_dialog = function(parent_dialog, old_item, item_index)
 		label = "Layers:",
 		option = layers_option,
 		options = layers_options,
+		onchange = function()
+			export_item.layers = d.data.layers_combobox
+		end,
 	})
 	d:combobox({
 		id = "frames_combobox",
 		label = "Frames:",
-		option = old_item and old_item.frames or "All frames",
+		option = export_item.frames,
 		options = { "All frames", "Selected frames" },
+		onchange = function()
+			export_item.frames = d.data.frames_combobox
+		end,
 	})
 	d:combobox({
 		id = "animation_direction_combobox",
 		label = "Animation Direction:",
-		option = old_item and old_item.animation_direction or "Forward",
+		option = export_item.animation_direction,
 		options = { "Forward", "Reverse", "Ping-pong", "Ping-pong Reverse" },
+		onchange = function()
+			export_item.animation_direction = d.data.animation_direction_combobox
+		end,
 	})
 	d:check({
 		id = "export_for_twitter_check",
 		text = "Export for Twitter",
-		selected = old_item and old_item.export_for_twitter,
+		selected = export_item.export_for_twitter,
+		onclick = function()
+			export_item.export_for_twitter = d.data.export_for_twitter_check
+		end,
 	})
 	d:newrow()
 	d:check({
 		id = "ignore_empty_frames_check",
 		text = "Ignore empty frames",
-		selected = old_item and old_item.ignore_empty_frames,
+		selected = export_item.ignore_empty_frames,
+		onclick = function()
+			export_item.ignore_empty_frames = d.data.ignore_empty_frames_check
+		end,
 	})
 	d:separator()
 	d:label({
@@ -211,32 +265,7 @@ show_export_item_dialog = function(parent_dialog, old_item, item_index)
 		focus = true,
 		enabled = not has_output_file_collision(output_file),
 		onclick = function()
-			local data = d.data
-			local output_file = data.output_file
-
-			local resize_combobox = tonumber(data.resize_combobox:gsub("%%", ""), 10) -- Remove % suffix and parse to base 10 number
-			local resize_custom = data.resize_number
-			local resize = use_custom_resize and resize_custom or resize_combobox
-			local area = data.area_combobox
-			local layers = data.layers_combobox
-			local frames = data.frames_combobox
-			local animation_direction = data.animation_direction_combobox
-			local export_for_twitter = data.export_for_twitter_check
-			local ignore_empty_frames = data.ignore_empty_frames_check
-
-			local props = app.sprite.properties(PLUGIN_KEY)
-			app.transaction(function()
-				local export_items = props.export_items or {}
-				local export_item = {
-					output_file = output_file,
-					layers = layers,
-					area = area,
-					resize = resize,
-					frames = frames,
-					animation_direction = animation_direction,
-					export_for_twitter = export_for_twitter,
-					ignore_empty_frames = ignore_empty_frames,
-				}
+			app.transaction("Save export item", function()
 				if old_item then
 					export_items[item_index] = export_item
 				else
@@ -246,6 +275,7 @@ show_export_item_dialog = function(parent_dialog, old_item, item_index)
 			end)
 			d:close()
 			parent_dialog:close()
+			app.refresh()
 			show_export_multiple_dialog()
 		end,
 	})
@@ -267,7 +297,7 @@ show_export_item_dialog = function(parent_dialog, old_item, item_index)
 		bounds.width = saved_bounds.width
 		bounds.height = saved_bounds.height
 	end
-	d:show({ bounds = bounds, autoscrollbars = true })
+	d:show({ wait = true, bounds = bounds, autoscrollbars = true })
 end
 
 local function edit_export_item(parent_dialog, old_item, index)
@@ -284,6 +314,7 @@ show_export_multiple_dialog = function()
 	if props.export_items == nil then
 		props.export_items = {}
 	end
+	local export_items = props.export_items
 
 	local d
 	d = Dialog({
@@ -333,12 +364,12 @@ show_export_multiple_dialog = function()
 		d:button({
 			text = "Remove",
 			onclick = function()
-				app.transaction(function()
-					local export_items = props.export_items
+				app.transaction("Remove export item", function()
 					table.remove(export_items, i)
 					props.export_items = export_items
 				end)
 				d:close()
+				app.refresh()
 				show_export_multiple_dialog()
 			end,
 		})
@@ -359,16 +390,15 @@ show_export_multiple_dialog = function()
 	d:button({ text = "Cancel" })
 
 	local saved_bounds = state.plugin.preferences.export_multiple_dialog_bounds
-	if saved_bounds == nil then
-		d:show({ autoscrollbars = true })
-	else
-		local bounds = Rectangle()
+	local bounds = nil
+	if saved_bounds ~= nil then
+		bounds = Rectangle()
 		bounds.x = saved_bounds.x
 		bounds.y = saved_bounds.y
 		bounds.width = saved_bounds.width
 		bounds.height = saved_bounds.height
-		d:show({ bounds = bounds, autoscrollbars = true })
 	end
+	d:show({ wait = false, bounds = bounds, autoscrollbars = true })
 end
 
 function init(plugin)
