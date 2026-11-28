@@ -8,6 +8,11 @@ local MAX_OUTPUT_FILE_PREVIEW_LENGTH = 50
 
 local state = {
 	plugin = nil,
+	undo = {
+		sprite = nil,
+		entries = {},
+		pointer = 0,
+	},
 }
 
 local ExportItem = {
@@ -60,9 +65,53 @@ local function export_all()
 	app.alert("todo")
 end
 
+local function init_undo_history(sprite)
+	-- We don't want to share undo entries between sprites
+	if state.undo.sprite ~= sprite then
+		state.undo.sprite = sprite
+		state.undo.entries = {}
+		state.undo.pointer = 0
+	end
+end
+
+local function record_change(export_items, undo_action, redo_action)
+	redo_action(export_items)
+
+	for i = #state.undo.entries, state.undo.pointer + 1, -1 do
+		state.undo.entries[i] = nil
+	end
+	table.insert(state.undo.entries, {
+		undo = undo_action,
+		redo = redo_action,
+	})
+	state.undo.pointer = #state.undo.entries
+end
+
+local function copy_export_item(item)
+	local copy = {}
+	for key, value in pairs(item) do
+		copy[key] = value
+	end
+	return ExportItem:new(copy)
+end
+
+local function copy_export_items(items)
+	local copies = {}
+	for i, item in ipairs(items) do
+		copies[i] = copy_export_item(item)
+	end
+	return copies
+end
+
+local function persist_export_items(props, export_items)
+	app.transaction("Edit Export Items", function()
+		props.export_items = copy_export_items(export_items)
+	end)
+end
+
 local show_export_multiple_dialog, show_export_item_dialog
 
-show_export_item_dialog = function(parent_dialog, old_item, item_index)
+show_export_item_dialog = function(parent_dialog, old_item, item_index, export_items, props)
 	assert(app.sprite ~= nil)
 	assert(state.plugin ~= nil)
 
@@ -71,9 +120,7 @@ show_export_item_dialog = function(parent_dialog, old_item, item_index)
 	local resize_options = { "25%", "50%", "100%", "200%", "300%", "400%", "500%", "600%", "700%", "800%", "900%", "1000%" }
 	-- stylua: ignore end
 
-	local props = app.sprite.properties(PLUGIN_KEY)
-	local export_items = props.export_items or {}
-	local export_item = ExportItem:new(old_item)
+	local export_item = old_item and copy_export_item(old_item) or ExportItem:new()
 
 	if not old_item then
 		export_item.output_file = app.sprite.filename:gsub("%.aseprite$", ".") .. default_extension
@@ -265,14 +312,24 @@ show_export_item_dialog = function(parent_dialog, old_item, item_index)
 		focus = true,
 		enabled = not has_output_file_collision(output_file),
 		onclick = function()
-			app.transaction("Save export item", function()
+			local saved_index = item_index or (#export_items + 1)
+			local previous_item = old_item and export_items[item_index]
+			local function undo_save(items)
 				if old_item then
-					export_items[item_index] = export_item
+					items[saved_index] = previous_item
 				else
-					table.insert(export_items, export_item)
+					table.remove(items, saved_index)
 				end
-				props.export_items = export_items
-			end)
+			end
+			local function redo_save(items)
+				if old_item then
+					items[saved_index] = export_item
+				else
+					table.insert(items, saved_index, export_item)
+				end
+			end
+			record_change(export_items, undo_save, redo_save)
+			persist_export_items(props, export_items)
 			d:close()
 			parent_dialog:close()
 			app.refresh()
@@ -300,21 +357,22 @@ show_export_item_dialog = function(parent_dialog, old_item, item_index)
 	d:show({ wait = true, bounds = bounds, autoscrollbars = true })
 end
 
-local function edit_export_item(parent_dialog, old_item, index)
-	show_export_item_dialog(parent_dialog, old_item, index)
+local function edit_export_item(parent_dialog, old_item, index, export_items, props)
+	show_export_item_dialog(parent_dialog, old_item, index, export_items, props)
 end
 
-local function new_export_item(parent_dialog)
-	show_export_item_dialog(parent_dialog)
+local function new_export_item(parent_dialog, export_items, props)
+	show_export_item_dialog(parent_dialog, nil, nil, export_items, props)
 end
 
 show_export_multiple_dialog = function()
-	local props = app.sprite.properties(PLUGIN_KEY)
-
-	if props.export_items == nil then
-		props.export_items = {}
+	local sprite = app.sprite
+	init_undo_history(sprite)
+	local props = sprite.properties(PLUGIN_KEY)
+	local export_items = props.export_items or {}
+	for i, item in ipairs(export_items) do
+		export_items[i] = ExportItem:new(item)
 	end
-	local export_items = props.export_items
 
 	local d
 	d = Dialog({
@@ -329,7 +387,8 @@ show_export_multiple_dialog = function()
 			}
 		end,
 	})
-	if #props.export_items == 0 then
+
+	if #export_items == 0 then
 		d:label({ text = "" })
 		d:newrow()
 		d:label({ text = "This sprite doesn't have export items" })
@@ -337,19 +396,20 @@ show_export_multiple_dialog = function()
 		d:label({ text = "" })
 		d:separator()
 	end
-	for i, item in ipairs(props.export_items) do
+	for i, item in ipairs(export_items) do
 		d:label({ label = truncate_front(item.output_file, MAX_OUTPUT_FILE_PREVIEW_LENGTH) })
+		local info_label = item.resize
+			.. "%"
+			.. " · "
+			.. item.area
+			.. " · "
+			.. item.layers
+			.. " · "
+			.. item.frames
+			.. " · "
+			.. item.animation_direction
 		d:button({
-			label = item.resize
-				.. "%"
-				.. " · "
-				.. item.area
-				.. " · "
-				.. item.layers
-				.. " · "
-				.. item.frames
-				.. " · "
-				.. item.animation_direction,
+			label = info_label,
 			text = "Export",
 			onclick = function()
 				app.alert("todo")
@@ -358,16 +418,21 @@ show_export_multiple_dialog = function()
 		d:button({
 			text = "Edit",
 			onclick = function()
-				edit_export_item(d, item, i)
+				edit_export_item(d, item, i, export_items, props)
 			end,
 		})
 		d:button({
 			text = "Remove",
 			onclick = function()
-				app.transaction("Remove export item", function()
-					table.remove(export_items, i)
-					props.export_items = export_items
-				end)
+				local removed_item = export_items[i]
+				local function undo_remove(items)
+					table.insert(items, i, removed_item)
+				end
+				local function redo_remove(items)
+					table.remove(items, i)
+				end
+				record_change(export_items, undo_remove, redo_remove)
+				persist_export_items(props, export_items)
 				d:close()
 				app.refresh()
 				show_export_multiple_dialog()
@@ -376,15 +441,44 @@ show_export_multiple_dialog = function()
 		d:separator()
 	end
 	d:button({
+		id = "undo",
+		text = "Undo",
+		onclick = function()
+			local entry = state.undo.entries[state.undo.pointer]
+			entry.undo(export_items)
+			state.undo.pointer = state.undo.pointer - 1
+			persist_export_items(props, export_items)
+			d:close()
+			app.refresh()
+			show_export_multiple_dialog()
+		end,
+		enabled = state.undo.pointer > 0,
+	})
+	d:button({
+		id = "redo",
+		text = "Redo",
+		onclick = function()
+			local entry = state.undo.entries[state.undo.pointer + 1]
+			entry.redo(export_items)
+			state.undo.pointer = state.undo.pointer + 1
+			persist_export_items(props, export_items)
+			d:close()
+			app.refresh()
+			show_export_multiple_dialog()
+		end,
+		enabled = state.undo.pointer < #state.undo.entries,
+	})
+	d:newrow()
+	d:button({
 		text = "Export All",
 		focus = true,
-		enabled = #props.export_items > 0,
+		enabled = #export_items > 0,
 		onclick = export_all,
 	})
 	d:button({
 		text = "New Item",
 		onclick = function()
-			new_export_item(d)
+			new_export_item(d, export_items, props)
 		end,
 	})
 	d:button({ text = "Cancel" })
@@ -398,7 +492,7 @@ show_export_multiple_dialog = function()
 		bounds.width = saved_bounds.width
 		bounds.height = saved_bounds.height
 	end
-	d:show({ wait = false, bounds = bounds, autoscrollbars = true })
+	d:show({ wait = true, bounds = bounds, autoscrollbars = true })
 end
 
 function init(plugin)
