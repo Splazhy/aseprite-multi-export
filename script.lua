@@ -25,11 +25,39 @@ local ExportItem = {
 	export_for_twitter = false,
 	ignore_empty_frames = false,
 }
-ExportItem.__index = ExportItem
+ExportItem.mt = {
+	__index = ExportItem,
+	__tostring = function(self)
+		return string.format(
+			"%d%% · %s · %s · %s · %s",
+			self.resize,
+			self.area,
+			self.layers,
+			self.frames,
+			self.animation_direction
+		)
+	end,
+}
 
-function ExportItem:new(props)
-	local instance = props or {}
-	return setmetatable(instance, self)
+function ExportItem.new(props)
+	local instance = {}
+	setmetatable(instance, ExportItem.mt)
+	for k, v in pairs(props) do
+		instance[k] = v
+	end
+	return instance
+end
+
+function ExportItem:is_valid(sprite)
+	app.alert({ text = { "todo:", tostring(self) } })
+end
+
+function ExportItem:export(sprite)
+	if not self:is_valid(sprite) then
+		return
+	end
+	print(sprite.filename)
+	print(tostring(self))
 end
 
 local function truncate_front(str, max_len)
@@ -62,7 +90,13 @@ local function get_all_layers(sprite)
 end
 
 local function export_all()
-	app.alert("todo")
+	assert(app.sprite ~= nil)
+	local sprite = app.sprite
+	local props = sprite.properties(PLUGIN_KEY)
+	for _, item in ipairs(props.export_items) do
+		-- `item` doesn't have metatable of ExportItem set.
+		ExportItem.new(item):export(sprite)
+	end
 end
 
 local function init_undo_history(sprite)
@@ -87,18 +121,10 @@ local function record_change(export_items, undo_action, redo_action)
 	state.undo.pointer = #state.undo.entries
 end
 
-local function copy_export_item(item)
-	local copy = {}
-	for key, value in pairs(item) do
-		copy[key] = value
-	end
-	return ExportItem:new(copy)
-end
-
 local function copy_export_items(items)
 	local copies = {}
 	for i, item in ipairs(items) do
-		copies[i] = copy_export_item(item)
+		copies[i] = ExportItem.new(item)
 	end
 	return copies
 end
@@ -120,7 +146,7 @@ show_export_item_dialog = function(parent_dialog, old_item, item_index, export_i
 	local resize_options = { "25%", "50%", "100%", "200%", "300%", "400%", "500%", "600%", "700%", "800%", "900%", "1000%" }
 	-- stylua: ignore end
 
-	local export_item = old_item and copy_export_item(old_item) or ExportItem:new()
+	local export_item = ExportItem.new(old_item)
 
 	if not old_item then
 		export_item.output_file = app.sprite.filename:gsub("%.aseprite$", ".") .. default_extension
@@ -371,7 +397,7 @@ show_export_multiple_dialog = function()
 	local props = sprite.properties(PLUGIN_KEY)
 	local export_items = props.export_items or {}
 	for i, item in ipairs(export_items) do
-		export_items[i] = ExportItem:new(item)
+		export_items[i] = ExportItem.new(item)
 	end
 
 	local d
@@ -398,21 +424,13 @@ show_export_multiple_dialog = function()
 	end
 	for i, item in ipairs(export_items) do
 		d:label({ label = truncate_front(item.output_file, MAX_OUTPUT_FILE_PREVIEW_LENGTH) })
-		local info_label = item.resize
-			.. "%"
-			.. " · "
-			.. item.area
-			.. " · "
-			.. item.layers
-			.. " · "
-			.. item.frames
-			.. " · "
-			.. item.animation_direction
 		d:button({
-			label = info_label,
+			label = tostring(item),
 			text = "Export",
 			onclick = function()
-				app.alert("todo")
+				-- We need to wrap `props.export_items[i]` in new function because
+				-- Aseprite strip out metatable in properties.
+				ExportItem.new(props.export_items[i]):export(sprite)
 			end,
 		})
 		d:button({
