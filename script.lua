@@ -1,5 +1,3 @@
-local PLUGIN_KEY = "Splazhy/multi-export"
-
 local PLUGIN_DEFAULTS = {
 	new_item_dialog_size = { width = 600, height = 440 },
 }
@@ -13,7 +11,52 @@ local state = {
 		entries = {},
 		pointer = 0,
 	},
+	cache = {
+		layers = nil,
+		frames = nil,
+		dirty = true,
+	},
+	-- This will get increment when the code need to refresh the dialog.
+	-- Used to detect when to write cache.
+	hacky_counter_for_dialog_refresh = 0,
 }
+
+local function increment_hacky_counter()
+	state.hacky_counter_for_dialog_refresh = state.hacky_counter_for_dialog_refresh + 1
+end
+
+local function decrement_hacky_counter()
+	state.hacky_counter_for_dialog_refresh = state.hacky_counter_for_dialog_refresh - 1
+end
+
+-- Pull in global Aseprite variables/classes to unify LSP warnings
+local app = app
+local Uuid = Uuid
+local Dialog = Dialog
+local Rectangle = Rectangle
+
+-- Argument can be sprite, layer, cel, slice, tag, tileset, tile.
+local function get_props(object)
+	-- Aseprite requires the key to be in "publisher/extension-name" format
+	-- See: https://aseprite.org/api/properties#extension-defined-properties
+	return object.properties("Splazhy/multi-export")
+end
+
+local function get_prefs()
+	assert(state.plugin ~= nil)
+	return state.plugin.preferences
+end
+
+local function truncate_front(str, max_len)
+	if #str > max_len then
+		return "..." .. str:sub(-(max_len - 3))
+	end
+	return str
+end
+
+local function rtrim(s)
+	return (s:gsub("%s+$", ""))
+end
 
 local ExportItem = {
 	output_file = "Unnamed.aseprite",
@@ -32,8 +75,8 @@ ExportItem.mt = {
 			"%d%% · %s · %s · %s · %s",
 			self.resize,
 			self.area,
-			self.layers,
-			self.frames,
+			rtrim(self.layers),
+			rtrim(self.frames),
 			self.animation_direction
 		)
 	end,
@@ -49,7 +92,44 @@ function ExportItem.new(props)
 end
 
 function ExportItem:is_valid(sprite)
-	app.alert({ text = { "todo:", tostring(self) } })
+	assert(sprite ~= nil)
+
+	local no_need_to_check_layers = self.layers == "Visible layers" or self.layers == "Selected layers"
+	local no_need_to_check_frames = self.frames == "All frames" or self.frames == "Selected frames"
+
+	if no_need_to_check_layers and no_need_to_check_frames then
+		return true
+	end
+
+	local props = get_props(sprite)
+	local new = state.cache
+	local old = props.cache
+
+	local function is_stale(field, name)
+		if new[field][name] == nil then
+			return true
+		end
+		if new.dirty and old ~= nil and old[field] ~= nil and old[field][name] ~= new[field][name] then
+			return true
+		end
+		return false
+	end
+
+	local reasons = {}
+
+	if not no_need_to_check_frames and is_stale("frames", self.frames) then
+		table.insert(reasons, "tag")
+	end
+
+	if not no_need_to_check_layers and is_stale("layers", self.layers) then
+		table.insert(reasons, "layer")
+	end
+
+	if #reasons > 0 then
+		return false, "Invalid " .. table.concat(reasons, " and ")
+	end
+
+	return true
 end
 
 function ExportItem:export(sprite)
@@ -60,14 +140,41 @@ function ExportItem:export(sprite)
 	print(tostring(self))
 end
 
-local function truncate_front(str, max_len)
-	if #str > max_len then
-		return "..." .. str:sub(-(max_len - 3))
+local function cache_equals(new, old)
+	assert(new ~= nil)
+	if old == nil then
+		return false
 	end
-	return str
+
+	local fields = { "layers", "frames" }
+	for _, field in ipairs(fields) do
+		assert(new[field] ~= nil)
+		local old_field = old[field]
+		if not old_field then
+			return false
+		end
+		for k, v in pairs(new[field]) do
+			if old_field[k] ~= v then
+				return false
+			end
+		end
+		-- ensure old has no extra keys
+		for k in pairs(old_field) do
+			if new[field][k] == nil then
+				return false
+			end
+		end
+	end
+
+	return true
 end
 
-local function get_all_layers(sprite)
+-- This recursively get all layers in depth-first order.
+-- Returns a table with { layer=Layer, path=string } fields where path is
+-- in "Parent > Child > Grandchild" format, like in Aseprite Export menu.
+local function get_all_layers_and_its_path(sprite)
+	assert(sprite ~= nil)
+
 	local layers = {}
 
 	local function insert_self_and_children_layers(layer, parent_path)
@@ -89,10 +196,37 @@ local function get_all_layers(sprite)
 	return layers
 end
 
-local function export_all()
-	assert(app.sprite ~= nil)
-	local sprite = app.sprite
-	local props = sprite.properties(PLUGIN_KEY)
+-- Because Aseprite have UUID property for layer but not other things (like tag).
+-- We have to remedy that by inserting UUIDs into tag properties.
+local function get_all_tags_and_insert_uuids_to_properties(sprite)
+	assert(sprite ~= nil)
+
+	local tags = {}
+	local tags_with_no_uuid = {}
+	for _, tag in ipairs(sprite.tags) do
+		local tag_props = get_props(tag)
+		if tag_props.uuid == nil then
+			-- Generate a random UUID for each tags
+			-- (stored as strings because Aseprite props don't support 16-byte UUID object)
+			app.transaction("Multi Export: Insert UUID to '" .. tag.name .. "' tag", function()
+				tag_props.uuid = tostring(Uuid())
+				table.insert(tags_with_no_uuid, tag.name)
+			end)
+		end
+		table.insert(tags, tag)
+	end
+	if #tags_with_no_uuid > 0 then
+		local tag_string = table.concat(tags_with_no_uuid, ", ")
+		app.tip("Multi Export: Inserted UUID(s) to " .. tag_string .. " tag(s)")
+	end
+
+	return tags
+end
+
+local function export_all(sprite)
+	assert(sprite ~= nil)
+
+	local props = get_props(sprite)
 	for _, item in ipairs(props.export_items) do
 		-- `item` doesn't have metatable of ExportItem set.
 		ExportItem.new(item):export(sprite)
@@ -130,7 +264,7 @@ local function copy_export_items(items)
 end
 
 local function persist_export_items(props, export_items)
-	app.transaction("Edit Export Items", function()
+	app.transaction("Multi Export: Edit Export Items", function()
 		props.export_items = copy_export_items(export_items)
 	end)
 end
@@ -139,8 +273,10 @@ local show_export_multiple_dialog, show_export_item_dialog
 
 show_export_item_dialog = function(parent_dialog, old_item, item_index, export_items, props)
 	assert(app.sprite ~= nil)
-	assert(state.plugin ~= nil)
 
+	local prefs = get_prefs()
+
+	local sprite = app.sprite
 	local default_extension = app.preferences.export_file.image_default_extension
 	-- stylua: ignore start
 	local resize_options = { "25%", "50%", "100%", "200%", "300%", "400%", "500%", "600%", "700%", "800%", "900%", "1000%" }
@@ -149,7 +285,7 @@ show_export_item_dialog = function(parent_dialog, old_item, item_index, export_i
 	local export_item = ExportItem.new(old_item)
 
 	if not old_item then
-		export_item.output_file = app.sprite.filename:gsub("%.aseprite$", ".") .. default_extension
+		export_item.output_file = sprite.filename:gsub("%.aseprite$", ".") .. default_extension
 	end
 
 	local resize_option = nil
@@ -170,13 +306,14 @@ show_export_item_dialog = function(parent_dialog, old_item, item_index, export_i
 		end
 		return false
 	end
+
 	local d
 	d = Dialog({
 		title = old_item and "Edit Export Item" or "New Export Item",
 		parent = parent_dialog,
 		onclose = function()
 			local bounds = d.bounds
-			state.plugin.preferences.new_item_dialog_bounds = {
+			prefs.new_item_dialog_bounds = {
 				x = bounds.x,
 				y = bounds.y,
 				width = bounds.width,
@@ -251,41 +388,11 @@ show_export_item_dialog = function(parent_dialog, old_item, item_index, export_i
 			export_item.area = d.data.area_combobox
 		end,
 	})
-
-	local layer_option_to_ref = {}
-	local layers_options = {
-		"Visible layers",
-		"Selected layers",
-	}
-	local layers = get_all_layers(app.sprite)
-	for _, layer_info in ipairs(layers) do
-		local layer = layer_info.layer
-		local layer_type = layer.isGroup and "Group" or "Layer"
-		local layer_option = layer_type .. ": " .. layer_info.path
-		while layer_option_to_ref[layer_option] ~= nil do
-			-- HACK: Append duplicate layer names with spaces
-			layer_option = layer_option .. " "
-		end
-		table.insert(layers_options, layer_option)
-		local uuid = tostring(layer.uuid)
-		layer_option_to_ref[layer_option] = { uuid = uuid, layer = layer }
-	end
-	local layers_option = export_item.layers
-	local layers_option_found = false
-	for _, option in ipairs(layers_options) do
-		if option == layers_option then
-			layers_option_found = true
-			break
-		end
-	end
-	if not layers_option_found then
-		table.insert(layers_options, layers_option)
-	end
 	d:combobox({
 		id = "layers_combobox",
 		label = "Layers:",
-		option = layers_option,
-		options = layers_options,
+		option = export_item.layers,
+		options = state.layers_options,
 		onchange = function()
 			export_item.layers = d.data.layers_combobox
 		end,
@@ -294,7 +401,7 @@ show_export_item_dialog = function(parent_dialog, old_item, item_index, export_i
 		id = "frames_combobox",
 		label = "Frames:",
 		option = export_item.frames,
-		options = { "All frames", "Selected frames" },
+		options = state.frames_options,
 		onchange = function()
 			export_item.frames = d.data.frames_combobox
 		end,
@@ -356,6 +463,7 @@ show_export_item_dialog = function(parent_dialog, old_item, item_index, export_i
 			end
 			record_change(export_items, undo_save, redo_save)
 			persist_export_items(props, export_items)
+			increment_hacky_counter()
 			d:close()
 			parent_dialog:close()
 			app.refresh()
@@ -365,7 +473,7 @@ show_export_item_dialog = function(parent_dialog, old_item, item_index, export_i
 	d:button({ text = "Cancel" })
 
 	local bounds = Rectangle()
-	local saved_bounds = state.plugin.preferences.new_item_dialog_bounds
+	local saved_bounds = prefs.new_item_dialog_bounds
 	if saved_bounds == nil then
 		local win_w = app.window.width
 		local win_h = app.window.height
@@ -392,9 +500,54 @@ local function new_export_item(parent_dialog, export_items, props)
 end
 
 show_export_multiple_dialog = function()
+	assert(app.sprite ~= nil)
+
+	local prefs = get_prefs()
 	local sprite = app.sprite
+
+	state.layers = get_all_layers_and_its_path(sprite)
+	state.cache.dirty = false
+	state.cache.layers = {}
+	state.layers_options = { "Visible layers", "Selected layers" }
+	for _, layer_info in ipairs(state.layers) do
+		local layer = layer_info.layer
+		local layer_type = layer.isGroup and "Group" or "Layer"
+		local layers_option = layer_type .. ": " .. layer_info.path
+		while state.cache.layers[layers_option] ~= nil do
+			-- HACK: Append duplicate layer names with spaces
+			layers_option = layers_option .. " "
+		end
+		table.insert(state.layers_options, layers_option)
+		local uuid = tostring(layer.uuid)
+		state.cache.layers[layers_option] = uuid
+	end
+
+	state.tags = get_all_tags_and_insert_uuids_to_properties(sprite)
+	state.cache.frames = {}
+	state.frames_options = { "All frames", "Selected frames" }
+	for _, tag in ipairs(state.tags) do
+		local frames_option = "Tag: " .. tag.name
+		while state.cache.frames[frames_option] ~= nil do
+			-- HACK: Append duplicate layer names with spaces
+			frames_option = frames_option .. " "
+		end
+		table.insert(state.frames_options, frames_option)
+		local uuid = get_props(tag).uuid
+		assert(uuid ~= nil)
+		state.cache.frames[frames_option] = uuid
+	end
+
+	local props = get_props(sprite)
+	if props.cache == nil then
+		app.transaction("Multi Export: Layers & Tags UUID Cache", function()
+			props.cache = { layers = state.cache.layers, frames = state.cache.frames }
+		end)
+		app.tip("Multi Export: Initialized Layers & Tags UUID references")
+	elseif not cache_equals(state.cache, props.cache) then
+		state.cache.dirty = true
+	end
+
 	init_undo_history(sprite)
-	local props = sprite.properties(PLUGIN_KEY)
 	local export_items = props.export_items or {}
 	for i, item in ipairs(export_items) do
 		export_items[i] = ExportItem.new(item)
@@ -404,8 +557,19 @@ show_export_multiple_dialog = function()
 	d = Dialog({
 		title = "Export Multiple",
 		onclose = function()
+			if state.cache.dirty and state.hacky_counter_for_dialog_refresh <= 0 then
+				app.transaction("Multi Export: Layers & Tags UUID Cache", function()
+					props.cache = {
+						layers = state.cache.layers,
+						frames = state.cache.frames,
+					}
+				end)
+				app.tip("Multi Export: Layers or Tags was modified, updated UUID references.")
+			end
+			decrement_hacky_counter()
+
 			local bounds = d.bounds
-			state.plugin.preferences.export_multiple_dialog_bounds = {
+			prefs.export_multiple_dialog_bounds = {
 				x = bounds.x,
 				y = bounds.y,
 				width = bounds.width,
@@ -424,15 +588,27 @@ show_export_multiple_dialog = function()
 	end
 	for i, item in ipairs(export_items) do
 		d:label({ label = truncate_front(item.output_file, MAX_OUTPUT_FILE_PREVIEW_LENGTH) })
-		d:button({
-			label = tostring(item),
-			text = "Export",
-			onclick = function()
-				-- We need to wrap `props.export_items[i]` in new function because
-				-- Aseprite strip out metatable in properties.
-				ExportItem.new(props.export_items[i]):export(sprite)
-			end,
-		})
+		local valid, invalid_reason = item:is_valid(sprite)
+		if not valid then
+			d:label({ label = tostring(item) })
+			d:button({
+				label = string.format("Error: %s", invalid_reason),
+				text = "Export",
+				enabled = valid,
+				onclick = function()
+					item:export(sprite)
+				end,
+			})
+		else
+			d:button({
+				label = tostring(item),
+				text = "Export",
+				enabled = valid,
+				onclick = function()
+					item:export(sprite)
+				end,
+			})
+		end
 		d:button({
 			text = "Edit",
 			onclick = function()
@@ -451,6 +627,7 @@ show_export_multiple_dialog = function()
 				end
 				record_change(export_items, undo_remove, redo_remove)
 				persist_export_items(props, export_items)
+				increment_hacky_counter()
 				d:close()
 				app.refresh()
 				show_export_multiple_dialog()
@@ -466,6 +643,7 @@ show_export_multiple_dialog = function()
 			entry.undo(export_items)
 			state.undo.pointer = state.undo.pointer - 1
 			persist_export_items(props, export_items)
+			increment_hacky_counter()
 			d:close()
 			app.refresh()
 			show_export_multiple_dialog()
@@ -480,6 +658,7 @@ show_export_multiple_dialog = function()
 			entry.redo(export_items)
 			state.undo.pointer = state.undo.pointer + 1
 			persist_export_items(props, export_items)
+			increment_hacky_counter()
 			d:close()
 			app.refresh()
 			show_export_multiple_dialog()
@@ -491,7 +670,9 @@ show_export_multiple_dialog = function()
 		text = "Export All",
 		focus = true,
 		enabled = #export_items > 0,
-		onclick = export_all,
+		onclick = function()
+			export_all(sprite)
+		end,
 	})
 	d:button({
 		text = "New Item",
@@ -501,7 +682,7 @@ show_export_multiple_dialog = function()
 	})
 	d:button({ text = "Cancel" })
 
-	local saved_bounds = state.plugin.preferences.export_multiple_dialog_bounds
+	local saved_bounds = prefs.export_multiple_dialog_bounds
 	local bounds = nil
 	if saved_bounds ~= nil then
 		bounds = Rectangle()
@@ -516,7 +697,7 @@ end
 function init(plugin)
 	state.plugin = plugin
 
-	-- Add 'Export Multiple...' command in 'File > Export' menu
+	-- Add 'Export Multiple' command in 'File > Export' menu
 	plugin:newCommand({
 		id = "file_export_multiple",
 		title = "Export Multiple",
@@ -525,6 +706,9 @@ function init(plugin)
 			-- Only available when user has a project opened
 			return app.sprite ~= nil
 		end,
-		onclick = show_export_multiple_dialog,
+		onclick = function()
+			state.hacky_counter_for_dialog_refresh = 0
+			show_export_multiple_dialog()
+		end,
 	})
 end
