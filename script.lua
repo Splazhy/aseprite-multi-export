@@ -1,8 +1,24 @@
+-- Pull in global Aseprite variables/classes to disable LSP warnings in one place.
+---@diagnostic disable: undefined-global
+local app = app
+local Uuid = Uuid
+local Dialog = Dialog
+local Rectangle = Rectangle
+local Sprite = Sprite
+local AniDir = AniDir
+---@diagnostic enable: undefined-global
+
+-- Aseprite requires the key to be in "publisher/extension-name" format.
+-- See: https://aseprite.org/api/properties#extension-defined-properties
+--
+-- If you forked this repository, make sure to edit package.json
+-- and this string to be your name or alias.
+local PLUGIN_PROPS_KEY = "Splazhy/multi-export"
+
 local PLUGIN_DEFAULTS = {
 	new_item_dialog_size = { width = 600, height = 440 },
+	max_output_file_preview_length = 50,
 }
-
-local MAX_OUTPUT_FILE_PREVIEW_LENGTH = 50
 
 local state = {
 	plugin = nil,
@@ -16,30 +32,24 @@ local state = {
 		frames = nil,
 		dirty = true,
 	},
-	-- This will get increment when the code need to refresh the dialog.
-	-- Used to detect when to write cache.
-	hacky_counter_for_dialog_refresh = 0,
+	-- HACK: This will get increment when the code need to refresh the dialog.
+	-- Refreshing is done by closing and reopening the dialog.
+	-- By incrementing the counter before closing, it will let the dialog know
+	-- that this open call is a refresh and not invoked by user.
+	--
+	-- Used to detect when to write `props.cache`.
+	dialog_refresh_counter = 0,
 }
 
-local function increment_hacky_counter()
-	state.hacky_counter_for_dialog_refresh = state.hacky_counter_for_dialog_refresh + 1
-end
-
-local function decrement_hacky_counter()
-	state.hacky_counter_for_dialog_refresh = state.hacky_counter_for_dialog_refresh - 1
-end
-
--- Pull in global Aseprite variables/classes to unify LSP warnings
-local app = app
-local Uuid = Uuid
-local Dialog = Dialog
-local Rectangle = Rectangle
+-- Forward declarations
+local refresh_dialog
+local show_export_multiple_dialog
+local show_export_item_dialog
 
 -- Argument can be sprite, layer, cel, slice, tag, tileset, tile.
 local function get_props(object)
-	-- Aseprite requires the key to be in "publisher/extension-name" format
-	-- See: https://aseprite.org/api/properties#extension-defined-properties
-	return object.properties("Splazhy/multi-export")
+	assert(object ~= nil)
+	return object.properties(PLUGIN_PROPS_KEY)
 end
 
 local function get_prefs()
@@ -47,6 +57,7 @@ local function get_prefs()
 	return state.plugin.preferences
 end
 
+-- ("MyString", 6) -> "...ing"
 local function truncate_front(str, max_len)
 	if #str > max_len then
 		return "..." .. str:sub(-(max_len - 3))
@@ -136,8 +147,111 @@ function ExportItem:export(sprite)
 	if not self:is_valid(sprite) then
 		return
 	end
-	print(sprite.filename)
-	print(tostring(self))
+
+	-- Original selection before switching active Sprite to tmp_sprite
+	local user_area_selection = app.sprite.selection
+	local user_selected_frames = app.range.frames
+	local user_selected_layers = app.range.layers
+
+	local tmp_sprite = Sprite(sprite) -- This opens a new sprite tab
+	app.sprite = tmp_sprite
+
+	-- Area
+	-- If Area option is "Selection" but user didn't select anything (isEmpty == true),
+	-- Aseprite defaults to the whole canvas anyway.
+	if self.area == "Canvas" or user_area_selection.isEmpty then
+		tmp_sprite.selection:selectAll()
+	else
+		tmp_sprite.selection:add(user_area_selection)
+	end
+	assert(not tmp_sprite.selection.isEmpty)
+	tmp_sprite:crop(tmp_sprite.selection.bounds)
+
+	-- Resize
+	-- We resize after cropping so we don't have to calculate
+	-- scaled selection if we do the other way around.
+	app.command.spriteSize({
+		ui = false,
+		scale = self.resize / 100,
+	})
+
+	-- Layers
+	-- Selected layers will be turn visible if they were invisible.
+	-- Child layers' visibility stay the same.
+	--
+	-- If a group layer is selected but child layer(s) of that group is/are also selected,
+	-- then child layer(s) take precedence and discard unselected child layers even if they're visible.
+	--
+	-- Background and Tilemap layers are normal layers.
+	if self.layers == "Visible layers" then
+		-- Do nothing
+	elseif self.layers == "Selected layers" then
+		-- TODO: From user_selected_layers, find non-parent and non-child layers and make them invisible (or delete them)
+	else
+		local selected_uuid = state.cache.layers[self.layers]
+		local selected_layer = nil
+		for _, layer in ipairs(sprite.layers) do
+			if get_props(layer).uuid == selected_uuid then
+				selected_layer = layer
+				break
+			end
+		end
+		-- TODO: From selected_layer, find non-parent and non-child layers and make them invisible (or delete them)
+		assert(selected_layer ~= nil)
+	end
+
+	-- Animation Direction
+	local ANI_DIR_FROM_STRING = {
+		["Forward"] = AniDir.FORWARD,
+		["Backward"] = AniDir.BACKWARD,
+		["Ping-pong"] = AniDir.PING_PONG,
+		["Ping-pong Reverse"] = AniDir.PING_PONG_REVERSE,
+	}
+	local ani_dir = ANI_DIR_FROM_STRING[self.animation_direction]
+
+	-- Frames
+	local from_frame, to_frame = sprite.frames[1], sprite.frames[#sprite.frames] -- All frames
+	if self.frames == "All frames" then
+		-- Values are already set above, do nothing.
+	elseif self.frames == "Selected frames" then
+		-- FIXME: User can actually select a non-contiguous range of frames.
+		-- But we assumed that user select a contiguous one.
+		-- Idea: put saveFileCopyAs in a loop where i is frameNumber.
+		from_frame = user_selected_frames[1]
+		to_frame = user_selected_frames[#user_selected_frames]
+	else
+		local selected_uuid = state.cache.frames[self.frames]
+		local selected_tag = nil
+		for _, tag in ipairs(sprite.tags) do
+			if get_props(tag).uuid == selected_uuid then
+				selected_tag = tag
+				break
+			end
+		end
+		assert(selected_tag ~= nil)
+		from_frame = selected_tag.fromFrame
+		to_frame = selected_tag.toFrame
+	end
+
+	-- Export for Twitter
+	if self.export_for_twitter then
+		to_frame.duration = to_frame.duration / 4
+	end
+
+	app.command.saveFileCopyAs({
+		ui = true,
+		filename = self.output_file,
+		aniDir = ani_dir,
+		-- Yeah, way to go Lua. "Let's use 1 as first index, it's human-friendly".
+		-- Now we have to suffer with your bad design decision.
+		-- Aseprite `fromFrame`, `toFrame` is 0-indexed unlike Lua.
+		fromFrame = from_frame.frameNumber - 1,
+		toFrame = to_frame.frameNumber - 1,
+		-- Ignore empty frames
+		ignoreEmpty = self.ignore_empty_frames,
+	})
+
+	tmp_sprite:close()
 end
 
 local function cache_equals(new, old)
@@ -172,12 +286,22 @@ end
 -- This recursively get all layers in depth-first order.
 -- Returns a table with { layer=Layer, path=string } fields where path is
 -- in "Parent > Child > Grandchild" format, like in Aseprite Export menu.
-local function get_all_layers_and_its_path(sprite)
+local function get_all_layers_and_its_path_and_insert_uuids_to_properties(sprite)
 	assert(sprite ~= nil)
 
 	local layers = {}
+	local layers_with_no_uuid = {}
 
 	local function insert_self_and_children_layers(layer, parent_path)
+		local layer_props = get_props(layer)
+		if layer_props.uuid == nil then
+			-- NOTE: Aseprite's Layer object has `uuid` field, but that field
+			-- changes every time you open the project, which is not ideal.
+			app.transaction("Multi Export: Insert UUID to '" .. layer.name .. "' layer", function()
+				layer_props.uuid = tostring(Uuid())
+				table.insert(layers_with_no_uuid, layer.name)
+			end)
+		end
 		local layer_path = parent_path == "" and layer.name or parent_path .. " > " .. layer.name
 		if not layer.isGroup then
 			table.insert(layers, 1, { layer = layer, path = layer_path })
@@ -193,11 +317,9 @@ local function get_all_layers_and_its_path(sprite)
 		insert_self_and_children_layers(layer, "")
 	end
 
-	return layers
+	return layers, layers_with_no_uuid
 end
 
--- Because Aseprite have UUID property for layer but not other things (like tag).
--- We have to remedy that by inserting UUIDs into tag properties.
 local function get_all_tags_and_insert_uuids_to_properties(sprite)
 	assert(sprite ~= nil)
 
@@ -215,12 +337,8 @@ local function get_all_tags_and_insert_uuids_to_properties(sprite)
 		end
 		table.insert(tags, tag)
 	end
-	if #tags_with_no_uuid > 0 then
-		local tag_string = table.concat(tags_with_no_uuid, ", ")
-		app.tip("Multi Export: Inserted UUID(s) to " .. tag_string .. " tag(s)")
-	end
 
-	return tags
+	return tags, tags_with_no_uuid
 end
 
 local function export_all(sprite)
@@ -268,8 +386,6 @@ local function persist_export_items(props, export_items)
 		props.export_items = copy_export_items(export_items)
 	end)
 end
-
-local show_export_multiple_dialog, show_export_item_dialog
 
 show_export_item_dialog = function(parent_dialog, old_item, item_index, export_items, props)
 	assert(app.sprite ~= nil)
@@ -463,11 +579,8 @@ show_export_item_dialog = function(parent_dialog, old_item, item_index, export_i
 			end
 			record_change(export_items, undo_save, redo_save)
 			persist_export_items(props, export_items)
-			increment_hacky_counter()
 			d:close()
-			parent_dialog:close()
-			app.refresh()
-			show_export_multiple_dialog()
+			refresh_dialog(parent_dialog)
 		end,
 	})
 	d:button({ text = "Cancel" })
@@ -505,7 +618,8 @@ show_export_multiple_dialog = function()
 	local prefs = get_prefs()
 	local sprite = app.sprite
 
-	state.layers = get_all_layers_and_its_path(sprite)
+	local layers_with_no_uuid = {}
+	state.layers, layers_with_no_uuid = get_all_layers_and_its_path_and_insert_uuids_to_properties(sprite)
 	state.cache.dirty = false
 	state.cache.layers = {}
 	state.layers_options = { "Visible layers", "Selected layers" }
@@ -518,11 +632,12 @@ show_export_multiple_dialog = function()
 			layers_option = layers_option .. " "
 		end
 		table.insert(state.layers_options, layers_option)
-		local uuid = tostring(layer.uuid)
+		local uuid = get_props(layer).uuid
 		state.cache.layers[layers_option] = uuid
 	end
 
-	state.tags = get_all_tags_and_insert_uuids_to_properties(sprite)
+	local tags_with_no_uuid = {}
+	state.tags, tags_with_no_uuid = get_all_tags_and_insert_uuids_to_properties(sprite)
 	state.cache.frames = {}
 	state.frames_options = { "All frames", "Selected frames" }
 	for _, tag in ipairs(state.tags) do
@@ -535,6 +650,10 @@ show_export_multiple_dialog = function()
 		local uuid = get_props(tag).uuid
 		assert(uuid ~= nil)
 		state.cache.frames[frames_option] = uuid
+	end
+
+	if #layers_with_no_uuid + #tags_with_no_uuid > 0 then
+		app.tip("Multi Export: Inserted new UUID(s) to tags and layers properties")
 	end
 
 	local props = get_props(sprite)
@@ -557,7 +676,7 @@ show_export_multiple_dialog = function()
 	d = Dialog({
 		title = "Export Multiple",
 		onclose = function()
-			if state.cache.dirty and state.hacky_counter_for_dialog_refresh <= 0 then
+			if state.cache.dirty and state.dialog_refresh_counter <= 0 then
 				app.transaction("Multi Export: Layers & Tags UUID Cache", function()
 					props.cache = {
 						layers = state.cache.layers,
@@ -566,7 +685,7 @@ show_export_multiple_dialog = function()
 				end)
 				app.tip("Multi Export: Layers or Tags was modified, updated UUID references.")
 			end
-			decrement_hacky_counter()
+			state.dialog_refresh_counter = state.dialog_refresh_counter - 1
 
 			local bounds = d.bounds
 			prefs.export_multiple_dialog_bounds = {
@@ -587,7 +706,7 @@ show_export_multiple_dialog = function()
 		d:separator()
 	end
 	for i, item in ipairs(export_items) do
-		d:label({ label = truncate_front(item.output_file, MAX_OUTPUT_FILE_PREVIEW_LENGTH) })
+		d:label({ label = truncate_front(item.output_file, PLUGIN_DEFAULTS.max_output_file_preview_length) })
 		local valid, invalid_reason = item:is_valid(sprite)
 		if not valid then
 			d:label({ label = tostring(item) })
@@ -627,10 +746,7 @@ show_export_multiple_dialog = function()
 				end
 				record_change(export_items, undo_remove, redo_remove)
 				persist_export_items(props, export_items)
-				increment_hacky_counter()
-				d:close()
-				app.refresh()
-				show_export_multiple_dialog()
+				refresh_dialog(d)
 			end,
 		})
 		d:separator()
@@ -643,10 +759,7 @@ show_export_multiple_dialog = function()
 			entry.undo(export_items)
 			state.undo.pointer = state.undo.pointer - 1
 			persist_export_items(props, export_items)
-			increment_hacky_counter()
-			d:close()
-			app.refresh()
-			show_export_multiple_dialog()
+			refresh_dialog(d)
 		end,
 		enabled = state.undo.pointer > 0,
 	})
@@ -658,10 +771,7 @@ show_export_multiple_dialog = function()
 			entry.redo(export_items)
 			state.undo.pointer = state.undo.pointer + 1
 			persist_export_items(props, export_items)
-			increment_hacky_counter()
-			d:close()
-			app.refresh()
-			show_export_multiple_dialog()
+			refresh_dialog(d)
 		end,
 		enabled = state.undo.pointer < #state.undo.entries,
 	})
@@ -694,6 +804,14 @@ show_export_multiple_dialog = function()
 	d:show({ wait = true, bounds = bounds, autoscrollbars = true })
 end
 
+refresh_dialog = function(dialog)
+	state.dialog_refresh_counter = state.dialog_refresh_counter + 1
+	dialog:close()
+	app.refresh()
+	show_export_multiple_dialog()
+end
+
+---@diagnostic disable-next-line: lowercase-global
 function init(plugin)
 	state.plugin = plugin
 
@@ -707,7 +825,7 @@ function init(plugin)
 			return app.sprite ~= nil
 		end,
 		onclick = function()
-			state.hacky_counter_for_dialog_refresh = 0
+			state.dialog_refresh_counter = 0
 			show_export_multiple_dialog()
 		end,
 	})
