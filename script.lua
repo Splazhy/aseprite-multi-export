@@ -11,7 +11,7 @@ local AniDir = AniDir
 -- Aseprite requires the key to be in "publisher/extension-name" format.
 -- See: https://aseprite.org/api/properties#extension-defined-properties
 --
--- If you forked this repository, make sure to edit package.json
+-- If you fork this repository, make sure to edit package.json
 -- and this string to be your name or alias.
 local PLUGIN_PROPS_KEY = "Splazhy/multi-export"
 
@@ -20,6 +20,28 @@ local PLUGIN_DEFAULTS = {
 	max_output_file_preview_length = 50,
 }
 
+---@class (exact) UndoRedoFunction
+---@field undo fun(items: ExportItem[])
+---@field redo fun(items: ExportItem[])
+
+---@class (exact) UndoHistory
+---@field sprite any -- Aseprite's Sprite
+---@field entries UndoRedoFunction[]
+---@field pointer integer
+
+---@class (exact) LayerRefWithPath
+---@field layer any
+---@field path string
+
+---@class (exact) PluginState
+---@field plugin any -- Aseprite's Plugin
+---@field undo UndoHistory
+---@field layers_table table<string, LayerRefWithPath>
+---@field tags_table table<string, any>
+---@field layers_options string[]
+---@field frames_options string[]
+
+---@type PluginState
 local state = {
 	plugin = nil,
 	undo = {
@@ -27,18 +49,10 @@ local state = {
 		entries = {},
 		pointer = 0,
 	},
-	cache = {
-		layers = nil,
-		frames = nil,
-		dirty = true,
-	},
-	-- HACK: This will get increment when the code need to refresh the dialog.
-	-- Refreshing is done by closing and reopening the dialog.
-	-- By incrementing the counter before closing, it will let the dialog know
-	-- that this open call is a refresh and not invoked by user.
-	--
-	-- Used to detect when to write `props.cache`.
-	dialog_refresh_counter = 0,
+	layers_table = {},
+	tags_table = {},
+	layers_options = {},
+	frames_options = {},
 }
 
 -- Forward declarations
@@ -65,10 +79,44 @@ local function truncate_front(str, max_len)
 	return str
 end
 
-local function rtrim(s)
-	return (s:gsub("%s+$", ""))
+---This function appends to `target` table and doesn't return a new table.
+---(a = {a,b}, b = {c,d}) -> a = {a,b,c,d}, b = {c,d}
+---@param target any[]
+---@param source any[]
+local function merge_table(target, source)
+	for i = 1, #source do
+		target[#target + 1] = source[i]
+	end
 end
 
+local function get_all_child_layers(layer)
+	assert(layer ~= nil)
+	if layer.isGroup then
+		return {}
+	end
+	error("todo")
+end
+
+local function get_direct_parent_layers(layer)
+	assert(layer ~= nil)
+	error("todo")
+	return {}
+end
+
+local function get_layers_to_keep(layer)
+	local layers_to_keep = {}
+	for _, child in ipairs(get_all_child_layers(layer)) do
+		local uuid = get_props(child).uuid
+		layers_to_keep[uuid] = child
+	end
+	for _, parent in ipairs(get_direct_parent_layers(layer)) do
+		local uuid = get_props(parent).uuid
+		layers_to_keep[uuid] = parent
+	end
+	return layers_to_keep
+end
+
+---@class ExportItem
 local ExportItem = {
 	output_file = "Unnamed.aseprite",
 	resize = 100,
@@ -86,16 +134,17 @@ ExportItem.mt = {
 			"%d%% · %s · %s · %s · %s",
 			self.resize,
 			self.area,
-			rtrim(self.layers),
-			rtrim(self.frames),
+			self.layers,
+			self.frames,
 			self.animation_direction
 		)
 	end,
 }
 
 function ExportItem.new(props)
-	local instance = {}
-	setmetatable(instance, ExportItem.mt)
+	---@type ExportItem
+	local instance = setmetatable({}, ExportItem.mt)
+	props = props or {}
 	for k, v in pairs(props) do
 		instance[k] = v
 	end
@@ -108,31 +157,13 @@ function ExportItem:is_valid(sprite)
 	local no_need_to_check_layers = self.layers == "Visible layers" or self.layers == "Selected layers"
 	local no_need_to_check_frames = self.frames == "All frames" or self.frames == "Selected frames"
 
-	if no_need_to_check_layers and no_need_to_check_frames then
-		return true
-	end
-
-	local props = get_props(sprite)
-	local new = state.cache
-	local old = props.cache
-
-	local function is_stale(field, name)
-		if new[field][name] == nil then
-			return true
-		end
-		if new.dirty and old ~= nil and old[field] ~= nil and old[field][name] ~= new[field][name] then
-			return true
-		end
-		return false
-	end
-
 	local reasons = {}
 
-	if not no_need_to_check_frames and is_stale("frames", self.frames) then
+	if not no_need_to_check_frames and state.tags_table[self.frames] == nil then
 		table.insert(reasons, "tag")
 	end
 
-	if not no_need_to_check_layers and is_stale("layers", self.layers) then
+	if not no_need_to_check_layers and state.layers_table[self.layers] == nil then
 		table.insert(reasons, "layer")
 	end
 
@@ -153,27 +184,26 @@ function ExportItem:export(sprite)
 	local user_selected_frames = app.range.frames
 	local user_selected_layers = app.range.layers
 
-	local tmp_sprite = Sprite(sprite) -- This opens a new sprite tab
-	app.sprite = tmp_sprite
+	local output_sprite = Sprite(sprite) -- This opens a new sprite tab
+	app.sprite = output_sprite
 
 	-- Area
 	-- If Area option is "Selection" but user didn't select anything (isEmpty == true),
 	-- Aseprite defaults to the whole canvas anyway.
 	if self.area == "Canvas" or user_area_selection.isEmpty then
-		tmp_sprite.selection:selectAll()
+		output_sprite.selection:selectAll()
 	else
-		tmp_sprite.selection:add(user_area_selection)
+		output_sprite.selection:add(user_area_selection)
 	end
-	assert(not tmp_sprite.selection.isEmpty)
-	tmp_sprite:crop(tmp_sprite.selection.bounds)
+	assert(not output_sprite.selection.isEmpty)
+	output_sprite:crop(output_sprite.selection.bounds)
 
 	-- Resize
 	-- We resize after cropping so we don't have to calculate
 	-- scaled selection if we do the other way around.
-	app.command.spriteSize({
-		ui = false,
-		scale = self.resize / 100,
-	})
+	local scale = self.resize / 100
+	local new_size = { width = output_sprite.width * scale, height = output_sprite.height * scale }
+	output_sprite:resize(new_size)
 
 	-- Layers
 	-- Selected layers will be turn visible if they were invisible.
@@ -183,108 +213,81 @@ function ExportItem:export(sprite)
 	-- then child layer(s) take precedence and discard unselected child layers even if they're visible.
 	--
 	-- Background and Tilemap layers are normal layers.
+	local layers_to_keep = {}
 	if self.layers == "Visible layers" then
-		-- Do nothing
+		for _, layer in ipairs(output_sprite.layers) do
+			local uuid = get_props(layer).uuid
+			layers_to_keep[uuid] = true
+		end
 	elseif self.layers == "Selected layers" then
-		-- TODO: From user_selected_layers, find non-parent and non-child layers and make them invisible (or delete them)
-	else
-		local selected_uuid = state.cache.layers[self.layers]
+		for _, layer in ipairs(user_selected_layers) do
+			merge_table(layers_to_keep, get_layers_to_keep(layer))
+		end
+	else -- self.layers == "Layer: ..."
+		local selected_uuid = state.layers_table[self.layers]
 		local selected_layer = nil
 		for _, layer in ipairs(sprite.layers) do
 			if get_props(layer).uuid == selected_uuid then
 				selected_layer = layer
-				break
 			end
 		end
-		-- TODO: From selected_layer, find non-parent and non-child layers and make them invisible (or delete them)
 		assert(selected_layer ~= nil)
+		merge_table(layers_to_keep, get_layers_to_keep(selected_layer))
+	end
+	for _, layer in ipairs(output_sprite.layers) do
+		local uuid = get_props(layer).uuid
+		if not layers_to_keep[uuid] then
+			output_sprite:deleteLayer(layer)
+		end
 	end
 
-	-- Animation Direction
+	-- Frames
+	local frames_to_keep = {}
+	if self.frames == "All frames" then
+		for _, frame in ipairs(output_sprite.frames) do
+			frames_to_keep[frame.frameNumber] = true
+		end
+	elseif self.frames == "Selected frames" then
+		for _, frame in ipairs(user_selected_frames) do
+			frames_to_keep[frame.frameNumber] = true
+		end
+	else
+		local selected_tag = state.tags_table[self.frames]
+		assert(selected_tag ~= nil)
+		local from = selected_tag.fromFrame.frameNumber
+		local to = selected_tag.toFrame.frameNumber
+		for i = from, to, 1 do
+			frames_to_keep[i] = true
+		end
+	end
+	for i = #output_sprite.frames, 1, -1 do
+		local frame = output_sprite.frames[i]
+		if not frames_to_keep[frame.frameNumber] then
+			output_sprite:deleteFrame(frame.frameNumber)
+		end
+	end
+
+	-- TODO: Animation Direction
 	local ANI_DIR_FROM_STRING = {
 		["Forward"] = AniDir.FORWARD,
-		["Backward"] = AniDir.BACKWARD,
+		["Reverse"] = AniDir.BACKWARD,
 		["Ping-pong"] = AniDir.PING_PONG,
 		["Ping-pong Reverse"] = AniDir.PING_PONG_REVERSE,
 	}
 	local ani_dir = ANI_DIR_FROM_STRING[self.animation_direction]
 
-	-- Frames
-	local from_frame, to_frame = sprite.frames[1], sprite.frames[#sprite.frames] -- All frames
-	if self.frames == "All frames" then
-		-- Values are already set above, do nothing.
-	elseif self.frames == "Selected frames" then
-		-- FIXME: User can actually select a non-contiguous range of frames.
-		-- But we assumed that user select a contiguous one.
-		-- Idea: put saveFileCopyAs in a loop where i is frameNumber.
-		from_frame = user_selected_frames[1]
-		to_frame = user_selected_frames[#user_selected_frames]
-	else
-		local selected_uuid = state.cache.frames[self.frames]
-		local selected_tag = nil
-		for _, tag in ipairs(sprite.tags) do
-			if get_props(tag).uuid == selected_uuid then
-				selected_tag = tag
-				break
-			end
-		end
-		assert(selected_tag ~= nil)
-		from_frame = selected_tag.fromFrame
-		to_frame = selected_tag.toFrame
-	end
-
-	-- Export for Twitter
+	-- TODO: Export for Twitter
 	if self.export_for_twitter then
-		to_frame.duration = to_frame.duration / 4
+		error("todo")
 	end
 
-	app.command.saveFileCopyAs({
-		ui = true,
-		filename = self.output_file,
-		aniDir = ani_dir,
-		-- Yeah, way to go Lua. "Let's use 1 as first index, it's human-friendly".
-		-- Now we have to suffer with your bad design decision.
-		-- Aseprite `fromFrame`, `toFrame` is 0-indexed unlike Lua.
-		fromFrame = from_frame.frameNumber - 1,
-		toFrame = to_frame.frameNumber - 1,
-		-- Ignore empty frames
-		ignoreEmpty = self.ignore_empty_frames,
-	})
+	output_sprite:saveCopyAs(self.output_file)
 
-	tmp_sprite:close()
-end
-
-local function cache_equals(new, old)
-	assert(new ~= nil)
-	if old == nil then
-		return false
-	end
-
-	local fields = { "layers", "frames" }
-	for _, field in ipairs(fields) do
-		assert(new[field] ~= nil)
-		local old_field = old[field]
-		if not old_field then
-			return false
-		end
-		for k, v in pairs(new[field]) do
-			if old_field[k] ~= v then
-				return false
-			end
-		end
-		-- ensure old has no extra keys
-		for k in pairs(old_field) do
-			if new[field][k] == nil then
-				return false
-			end
-		end
-	end
-
-	return true
+	output_sprite:close()
 end
 
 -- This recursively get all layers in depth-first order.
--- Returns a table with { layer=Layer, path=string } fields where path is
+-- Returns an array with { layer=Layer, path=string } fields where path is
 -- in "Parent > Child > Grandchild" format, like in Aseprite Export menu.
 local function get_all_layers_and_its_path_and_insert_uuids_to_properties(sprite)
 	assert(sprite ~= nil)
@@ -618,38 +621,40 @@ show_export_multiple_dialog = function()
 	local prefs = get_prefs()
 	local sprite = app.sprite
 
-	local layers_with_no_uuid = {}
-	state.layers, layers_with_no_uuid = get_all_layers_and_its_path_and_insert_uuids_to_properties(sprite)
-	state.cache.dirty = false
-	state.cache.layers = {}
+	local function format_option(type, name, duplicates)
+		local meta_str = duplicates == 0 and "" or string.format("[%d]", duplicates)
+		return string.format("%s%s: %s", meta_str, type, name)
+	end
+
+	local layers, layers_with_no_uuid = get_all_layers_and_its_path_and_insert_uuids_to_properties(sprite)
 	state.layers_options = { "Visible layers", "Selected layers" }
-	for _, layer_info in ipairs(state.layers) do
+	state.layers_table = {}
+	for _, layer_info in ipairs(layers) do
 		local layer = layer_info.layer
 		local layer_type = layer.isGroup and "Group" or "Layer"
 		local layers_option = layer_type .. ": " .. layer_info.path
-		while state.cache.layers[layers_option] ~= nil do
-			-- HACK: Append duplicate layer names with spaces
-			layers_option = layers_option .. " "
+		local duplicates = 0
+		local layer_option = format_option(layer_type, layer_info.path, duplicates)
+		while state.layers_table[layer_option] ~= nil do
+			duplicates = duplicates + 1
+			layer_option = format_option(layer_type, layer_info.path, duplicates)
 		end
 		table.insert(state.layers_options, layers_option)
-		local uuid = get_props(layer).uuid
-		state.cache.layers[layers_option] = uuid
+		state.layers_table[layer_option] = layer
 	end
 
-	local tags_with_no_uuid = {}
-	state.tags, tags_with_no_uuid = get_all_tags_and_insert_uuids_to_properties(sprite)
-	state.cache.frames = {}
+	local tags, tags_with_no_uuid = get_all_tags_and_insert_uuids_to_properties(sprite)
 	state.frames_options = { "All frames", "Selected frames" }
-	for _, tag in ipairs(state.tags) do
-		local frames_option = "Tag: " .. tag.name
-		while state.cache.frames[frames_option] ~= nil do
-			-- HACK: Append duplicate layer names with spaces
-			frames_option = frames_option .. " "
+	state.tags_table = {}
+	for _, tag in ipairs(tags) do
+		local duplicates = 0
+		local frames_option = format_option("Tag", tag.name, duplicates)
+		while state.tags_table[frames_option] ~= nil do
+			duplicates = duplicates + 1
+			frames_option = format_option("Tag", tag.name, duplicates)
 		end
 		table.insert(state.frames_options, frames_option)
-		local uuid = get_props(tag).uuid
-		assert(uuid ~= nil)
-		state.cache.frames[frames_option] = uuid
+		state.tags_table[frames_option] = tag
 	end
 
 	if #layers_with_no_uuid + #tags_with_no_uuid > 0 then
@@ -657,14 +662,6 @@ show_export_multiple_dialog = function()
 	end
 
 	local props = get_props(sprite)
-	if props.cache == nil then
-		app.transaction("Multi Export: Layers & Tags UUID Cache", function()
-			props.cache = { layers = state.cache.layers, frames = state.cache.frames }
-		end)
-		app.tip("Multi Export: Initialized Layers & Tags UUID references")
-	elseif not cache_equals(state.cache, props.cache) then
-		state.cache.dirty = true
-	end
 
 	init_undo_history(sprite)
 	local export_items = props.export_items or {}
@@ -676,17 +673,6 @@ show_export_multiple_dialog = function()
 	d = Dialog({
 		title = "Export Multiple",
 		onclose = function()
-			if state.cache.dirty and state.dialog_refresh_counter <= 0 then
-				app.transaction("Multi Export: Layers & Tags UUID Cache", function()
-					props.cache = {
-						layers = state.cache.layers,
-						frames = state.cache.frames,
-					}
-				end)
-				app.tip("Multi Export: Layers or Tags was modified, updated UUID references.")
-			end
-			state.dialog_refresh_counter = state.dialog_refresh_counter - 1
-
 			local bounds = d.bounds
 			prefs.export_multiple_dialog_bounds = {
 				x = bounds.x,
@@ -805,7 +791,6 @@ show_export_multiple_dialog = function()
 end
 
 refresh_dialog = function(dialog)
-	state.dialog_refresh_counter = state.dialog_refresh_counter + 1
 	dialog:close()
 	app.refresh()
 	show_export_multiple_dialog()
@@ -825,7 +810,6 @@ function init(plugin)
 			return app.sprite ~= nil
 		end,
 		onclick = function()
-			state.dialog_refresh_counter = 0
 			show_export_multiple_dialog()
 		end,
 	})
