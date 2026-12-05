@@ -143,6 +143,29 @@ local function get_direct_parent_layers(layer)
 	return parent_layers
 end
 
+local function get_all_layers(sprite)
+	assert(sprite ~= nil)
+
+	local layers = {}
+
+	local function insert_self_and_children_layers(layer)
+		if not layer.isGroup then
+			table.insert(layers, 1, layer)
+			return
+		end
+		for _, child_layer in ipairs(layer.layers) do
+			insert_self_and_children_layers(child_layer)
+		end
+		table.insert(layers, 1, layer)
+	end
+
+	for _, layer in ipairs(sprite.layers) do
+		insert_self_and_children_layers(layer)
+	end
+
+	return layers
+end
+
 ---@param selected_layers any[]
 ---@return table<string, any>
 local function get_layers_to_make_visible(selected_layers)
@@ -181,6 +204,52 @@ local function get_layers_to_make_visible(selected_layers)
 	end
 
 	return layers_to_make_visible
+end
+
+-- Append a frame at idx to the Sprite. Don't forget that Lua is 1-indexed.
+-- Defaults `to_idx` to the last element if none provided.
+---@param sprite any
+---@param from_idx integer
+---@param to_idx integer?
+local function clone_frame(sprite, from_idx, to_idx)
+	to_idx = to_idx or (#sprite.frames + 1)
+	from_idx = from_idx
+	local new_frame = sprite:newEmptyFrame(to_idx)
+	new_frame.duration = sprite.frames[from_idx].duration
+	for _, layer in ipairs(sprite.layers) do
+		local src_cel = layer:cel(from_idx)
+		if src_cel then
+			-- Use src_cel.image:clone() so the cels aren't linked
+			sprite:newCel(layer, to_idx, src_cel.image:clone(), src_cel.position)
+		end
+	end
+end
+
+-- Move Frame from one place to another in Sprite. Don't forget that Lua is 1-indexed.
+---@param sprite any
+---@param from_idx integer
+---@param to_idx integer
+local function move_frame(sprite, from_idx, to_idx)
+	clone_frame(sprite, from_idx, to_idx)
+	sprite:deleteFrame(from_idx)
+end
+
+---@param sprite any
+local function reverse_frames(sprite)
+	local last = #sprite.frames
+	for i = 1, last - 1 do
+		-- We need last + 1 here to actually select the last frame (idk why).
+		move_frame(sprite, last + 1, i)
+	end
+end
+
+---@param sprite any
+local function ping_pong_frames(sprite)
+	local last = #sprite.frames
+	-- Don't clone the first frame
+	for i = 2, last - 1 do
+		clone_frame(sprite, i, last + 1)
+	end
 end
 
 ---@class ExportItem
@@ -280,14 +349,7 @@ function ExportItem:export(sprite)
 	-- then child layer(s) take precedence and discard unselected child layers even if they're visible.
 	--
 	-- Background and Tilemap layers are normal layers.
-	local output_layers = (function()
-		local res = {}
-		local layers = get_all_layers_and_its_path_and_insert_uuids_to_properties(output_sprite)
-		for _, info in ipairs(layers) do
-			table.insert(res, info.layer)
-		end
-		return res
-	end)()
+	local output_layers = get_all_layers(output_sprite)
 	local layers_to_make_visible = {}
 	if self.layers == "Visible layers" then
 		for _, layer in ipairs(output_layers) do
@@ -335,11 +397,12 @@ function ExportItem:export(sprite)
 	if self.animation_direction == "Forward" then
 		-- Do nothing
 	elseif self.animation_direction == "Reverse" then
-		-- TODO: Reverse
+		reverse_frames(output_sprite)
 	elseif self.animation_direction == "Ping-pong" then
-		-- TODO: Ping-pong
+		ping_pong_frames(output_sprite)
 	elseif self.animation_direction == "Ping-pong Reverse" then
-		-- TODO: Ping-pong reverse
+		reverse_frames(output_sprite)
+		ping_pong_frames(output_sprite)
 	else
 		-- This should be unreachable to the user.
 		error("Invalid animation direction")
