@@ -387,7 +387,55 @@ function ExportItem:export(sprite)
 	for i = #output_sprite.frames, 1, -1 do
 		local frame = output_sprite.frames[i]
 		if not frames_to_keep[frame.frameNumber] then
-			output_sprite:deleteFrame(frame.frameNumber)
+			output_sprite:deleteFrame(frame)
+		end
+	end
+
+	-- Ignore empty frames
+	--
+	-- NOTE:
+	-- The behavior of this extension doesn't match Aseprite completely.
+	-- As file numbering in Aseprite accounts empty frames while the extension doesn't.
+	--
+	-- Example:
+	--
+	-- [1] [2] [3]
+	--  #   .   #
+	--
+	-- [n] is a frame, # is a non-empty cel, . is an empty cel.
+	--
+	-- If user export these frames as 'image.png' with 'Ignore empty frames' checked,
+	-- Aseprite would create 'image1.png' and 'image3.png',
+	-- but the extension would create 'image1.png' and 'image2.png'.
+	--
+	-- As this extension relies on `sprite:saveCopyAs()` functionality,
+	-- we can't match Aseprite's behavior from this function.
+	if self.ignore_empty_frames then
+		local override_exts = {
+			["ase"] = true,
+			["aseprite"] = true,
+			["gif"] = true,
+			["webp"] = true,
+			["flc"] = true,
+			["fli"] = true,
+			["ico"] = true,
+			["cur"] = true,
+		}
+		local file_ext = app.fs.fileExtension(self.output_file)
+		if override_exts[file_ext] then
+			-- Do nothing, because this file format needs empty frames intact.
+		else
+			for i = #output_sprite.frames, 1, -1 do
+				local frame = output_sprite.frames[i]
+				for _, layer in ipairs(output_layers) do
+					local cel = layer:cel(frame)
+					if cel ~= nil and not cel.image:isEmpty() then
+						goto continue
+					end
+				end
+				output_sprite:deleteFrame(frame)
+				::continue::
+			end
 		end
 	end
 
