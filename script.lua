@@ -213,10 +213,10 @@ end
 ---@param to_idx integer?
 local function clone_frame(sprite, from_idx, to_idx)
 	to_idx = to_idx or (#sprite.frames + 1)
-	from_idx = from_idx
 	local new_frame = sprite:newEmptyFrame(to_idx)
 	new_frame.duration = sprite.frames[from_idx].duration
-	for _, layer in ipairs(sprite.layers) do
+	local layers = get_all_layers(sprite)
+	for _, layer in ipairs(layers) do
 		local src_cel = layer:cel(from_idx)
 		if src_cel then
 			-- Use src_cel.image:clone() so the cels aren't linked
@@ -225,7 +225,6 @@ local function clone_frame(sprite, from_idx, to_idx)
 	end
 end
 
--- Move Frame from one place to another in Sprite. Don't forget that Lua is 1-indexed.
 ---@param sprite any
 ---@param from_idx integer
 ---@param to_idx integer
@@ -331,7 +330,6 @@ function ExportItem:export(sprite)
 	else
 		output_sprite.selection:add(user_area_selection)
 	end
-	assert(not output_sprite.selection.isEmpty)
 	output_sprite:crop(output_sprite.selection.bounds)
 
 	-- Resize
