@@ -480,6 +480,19 @@ local function export_all(sprite)
 	assert(sprite ~= nil)
 
 	local props = get_props(sprite)
+
+	if props.export_items == nil or #props.export_items == 0 then
+		local result = app.alert({
+			title = PLUGIN_PROPS_KEY,
+			text = "This sprite doesn't have any export items!",
+			buttons = { "OK", "Add Export Items" },
+		})
+		if result == 2 then
+			show_export_multiple_dialog()
+		end
+		return
+	end
+
 	for _, item in ipairs(props.export_items) do
 		-- `item` doesn't have metatable of ExportItem set.
 		ExportItem.new(item):export(sprite)
@@ -935,14 +948,23 @@ function init(plugin)
 	-- Add 'Export Multiple' command in 'File > Export' menu
 	plugin:newCommand({
 		id = "file_export_multiple",
-		title = "Export Multiple",
+		title = "Export Multiple...",
 		group = "file_export_1", -- id of Export section
 		onenabled = function()
 			-- Only available when user has a project opened
 			return app.sprite ~= nil
 		end,
+		onclick = show_export_multiple_dialog,
+	})
+	plugin:newCommand({
+		id = "file_export_all",
+		title = "Export All",
+		group = "file_export_1",
+		onenabled = function()
+			return app.sprite ~= nil
+		end,
 		onclick = function()
-			show_export_multiple_dialog()
+			export_all(app.sprite)
 		end,
 	})
 end
