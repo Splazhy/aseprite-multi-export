@@ -292,7 +292,7 @@ function ExportItem:export(sprite)
 	if self.layers == "Visible layers" then
 		for _, layer in ipairs(output_layers) do
 			local uuid = get_props(layer).uuid
-			layers_to_make_visible[uuid] = true
+			layers_to_make_visible[uuid] = layer.isVisible -- Keep every layer as-is
 		end
 	elseif self.layers == "Selected layers" then
 		merge_tables(layers_to_make_visible, get_layers_to_make_visible(user_selected_layers))
