@@ -5,7 +5,6 @@ local Uuid = Uuid
 local Dialog = Dialog
 local Rectangle = Rectangle
 local Sprite = Sprite
-local AniDir = AniDir
 ---@diagnostic enable: undefined-global
 
 -- Aseprite requires the key to be in "publisher/extension-name" format.
@@ -13,6 +12,7 @@ local AniDir = AniDir
 --
 -- If you fork this repository, make sure to edit package.json
 -- and this string to be your name or alias.
+---@type string
 local PLUGIN_PROPS_KEY = "Splazhy/multi-export"
 
 local PLUGIN_DEFAULTS = {
@@ -36,8 +36,8 @@ local PLUGIN_DEFAULTS = {
 ---@class (exact) PluginState
 ---@field plugin any -- Aseprite's Plugin
 ---@field undo UndoHistory
----@field layers_table table<string, LayerRefWithPath>
----@field tags_table table<string, any>
+---@field layers_table table<string, any> -- Aseprite's Layer
+---@field tags_table table<string, any> -- Aseprite's Tag
 ---@field layers_options string[]
 ---@field frames_options string[]
 
@@ -56,9 +56,14 @@ local state = {
 }
 
 -- Forward declarations
+---@type fun(dialog: any)
 local refresh_dialog
+---@type fun()
 local show_export_multiple_dialog
+---@type fun(parent_dialog: any, old_item: ExportItem?, item_index: integer?, export_items: ExportItem[], props: any)
 local show_export_item_dialog
+---@type fun(sprite: any): LayerRefWithPath[], any[]
+local get_all_layers_and_its_path_and_insert_uuids_to_properties
 
 -- Argument can be sprite, layer, cel, slice, tag, tileset, tile.
 local function get_props(object)
@@ -71,7 +76,10 @@ local function get_prefs()
 	return state.plugin.preferences
 end
 
--- ("MyString", 6) -> "...ing"
+---("MyString", 6) -> "...ing"
+---@param str string
+---@param max_len integer
+---@return string
 local function truncate_front(str, max_len)
 	if #str > max_len then
 		return "..." .. str:sub(-(max_len - 3))
@@ -79,41 +87,100 @@ local function truncate_front(str, max_len)
 	return str
 end
 
----This function appends to `target` table and doesn't return a new table.
----(a = {a,b}, b = {c,d}) -> a = {a,b,c,d}, b = {c,d}
----@param target any[]
----@param source any[]
-local function merge_table(target, source)
-	for i = 1, #source do
-		target[#target + 1] = source[i]
+---This function adds to `target` table and doesn't return a new table.
+---@param target table<any, any>
+---@param source table<any, any>
+local function merge_tables(target, source)
+	for k, v in pairs(source) do
+		target[k] = v
 	end
+	return target
+end
+
+local function merge_arrays(target, source)
+	for _, v in ipairs(source) do
+		table.insert(target, v)
+	end
+	return target
 end
 
 local function get_all_child_layers(layer)
 	assert(layer ~= nil)
-	if layer.isGroup then
+	if not layer.isGroup then
 		return {}
 	end
-	error("todo")
+	local child_layers = {}
+	for _, child in ipairs(layer.layers) do
+		table.insert(child_layers, child)
+		merge_arrays(child_layers, get_all_child_layers(child))
+	end
+	return child_layers
 end
 
+---@param layer any
+---@return any[]
 local function get_direct_parent_layers(layer)
 	assert(layer ~= nil)
-	error("todo")
-	return {}
+	local parent_layers = {}
+
+	-- We need this function because parent of layer can either be
+	-- a Group Layer or a SPRITE, which doesn't have 'parent' field
+	-- and crashes when you try to access it. So pcall it is.
+	local function get_parent_safe(layer_or_sprite)
+		local ok, parent = pcall(function()
+			local res = layer_or_sprite.parent
+			local _ = res.parent -- This would crash if res is a Sprite object.
+			return res
+		end)
+		return ok and parent or nil
+	end
+
+	local p = get_parent_safe(layer)
+	while p ~= nil do
+		table.insert(parent_layers, p)
+		p = get_parent_safe(p)
+	end
+	return parent_layers
 end
 
-local function get_layers_to_keep(layer)
-	local layers_to_keep = {}
-	for _, child in ipairs(get_all_child_layers(layer)) do
-		local uuid = get_props(child).uuid
-		layers_to_keep[uuid] = child
+---@param selected_layers any[]
+---@return table<string, any>
+local function get_layers_to_make_visible(selected_layers)
+	assert(selected_layers ~= nil)
+
+	local layers_to_make_visible = {}
+
+	-- Pass 1: Put every selected layers into `layers_to_keep`
+	-- and populate `group_layers_with_selected_child`.
+	local group_layers_with_selected_child = {}
+	for _, selected_layer in ipairs(selected_layers) do
+		local uuid = get_props(selected_layer).uuid
+		layers_to_make_visible[uuid] = selected_layer
+		if not selected_layer.isGroup then
+			local parents = get_direct_parent_layers(selected_layer)
+			for _, parent in ipairs(parents) do
+				uuid = get_props(parent).uuid
+				layers_to_make_visible[uuid] = selected_layer -- Make parents of selected layer visible
+				group_layers_with_selected_child[uuid] = parent
+			end
+		end
 	end
-	for _, parent in ipairs(get_direct_parent_layers(layer)) do
-		local uuid = get_props(parent).uuid
-		layers_to_keep[uuid] = parent
+	-- Pass 2: Keep visibility of unselected child layers
+	-- of selected group layer as-is.
+	for _, selected_layer in ipairs(selected_layers) do
+		local uuid = get_props(selected_layer).uuid
+		if selected_layer.isGroup and not group_layers_with_selected_child[uuid] then
+			local as_is_layers = get_all_child_layers(selected_layer)
+			for _, layer in ipairs(as_is_layers) do
+				if layer.isVisible then
+					uuid = get_props(layer).uuid
+					layers_to_make_visible[uuid] = layer
+				end
+			end
+		end
 	end
-	return layers_to_keep
+
+	return layers_to_make_visible
 end
 
 ---@class ExportItem
@@ -213,32 +280,29 @@ function ExportItem:export(sprite)
 	-- then child layer(s) take precedence and discard unselected child layers even if they're visible.
 	--
 	-- Background and Tilemap layers are normal layers.
-	local layers_to_keep = {}
+	local output_layers = (function()
+		local res = {}
+		local layers = get_all_layers_and_its_path_and_insert_uuids_to_properties(output_sprite)
+		for _, info in ipairs(layers) do
+			table.insert(res, info.layer)
+		end
+		return res
+	end)()
+	local layers_to_make_visible = {}
 	if self.layers == "Visible layers" then
-		for _, layer in ipairs(output_sprite.layers) do
+		for _, layer in ipairs(output_layers) do
 			local uuid = get_props(layer).uuid
-			layers_to_keep[uuid] = true
+			layers_to_make_visible[uuid] = true
 		end
 	elseif self.layers == "Selected layers" then
-		for _, layer in ipairs(user_selected_layers) do
-			merge_table(layers_to_keep, get_layers_to_keep(layer))
-		end
+		merge_tables(layers_to_make_visible, get_layers_to_make_visible(user_selected_layers))
 	else -- self.layers == "Layer: ..."
-		local selected_uuid = state.layers_table[self.layers]
-		local selected_layer = nil
-		for _, layer in ipairs(sprite.layers) do
-			if get_props(layer).uuid == selected_uuid then
-				selected_layer = layer
-			end
-		end
-		assert(selected_layer ~= nil)
-		merge_table(layers_to_keep, get_layers_to_keep(selected_layer))
+		local selected_layer = state.layers_table[self.layers]
+		merge_tables(layers_to_make_visible, get_layers_to_make_visible({ selected_layer }))
 	end
-	for _, layer in ipairs(output_sprite.layers) do
+	for _, layer in ipairs(output_layers) do
 		local uuid = get_props(layer).uuid
-		if not layers_to_keep[uuid] then
-			output_sprite:deleteLayer(layer)
-		end
+		layer.isVisible = layers_to_make_visible[uuid]
 	end
 
 	-- Frames
@@ -267,18 +331,25 @@ function ExportItem:export(sprite)
 		end
 	end
 
-	-- TODO: Animation Direction
-	local ANI_DIR_FROM_STRING = {
-		["Forward"] = AniDir.FORWARD,
-		["Reverse"] = AniDir.BACKWARD,
-		["Ping-pong"] = AniDir.PING_PONG,
-		["Ping-pong Reverse"] = AniDir.PING_PONG_REVERSE,
-	}
-	local ani_dir = ANI_DIR_FROM_STRING[self.animation_direction]
+	-- Animation Direction
+	if self.animation_direction == "Forward" then
+		-- Do nothing
+	elseif self.animation_direction == "Reverse" then
+		-- TODO: Reverse
+	elseif self.animation_direction == "Ping-pong" then
+		-- TODO: Ping-pong
+	elseif self.animation_direction == "Ping-pong Reverse" then
+		-- TODO: Ping-pong reverse
+	else
+		-- This should be unreachable to the user.
+		error("Invalid animation direction")
+	end
 
-	-- TODO: Export for Twitter
+	-- Export for Twitter
 	if self.export_for_twitter then
-		error("todo")
+		local last_frame_idx = #output_sprite.frames
+		local last_frame = output_sprite.frames[last_frame_idx]
+		last_frame.duration = last_frame.duration / 4
 	end
 
 	output_sprite:saveCopyAs(self.output_file)
@@ -289,7 +360,7 @@ end
 -- This recursively get all layers in depth-first order.
 -- Returns an array with { layer=Layer, path=string } fields where path is
 -- in "Parent > Child > Grandchild" format, like in Aseprite Export menu.
-local function get_all_layers_and_its_path_and_insert_uuids_to_properties(sprite)
+get_all_layers_and_its_path_and_insert_uuids_to_properties = function(sprite)
 	assert(sprite ~= nil)
 
 	local layers = {}
